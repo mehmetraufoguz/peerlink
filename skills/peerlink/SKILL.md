@@ -79,7 +79,7 @@ Relay bu makinede çalışmadan tek seferlik göndermek için (cevap dönmez):
 | eş etiketi seninle aynı | iki makine aynı `--label` | birini değiştir; etiket makine başına benzersiz |
 | relay UP ama `ListAgents` proxy göstermiyor | Claude Code sürümü protokolü değiştirmiş olabilir; ya da ölü kayıtlar | `peerlink doctor` sürüm uyarısına bak; `peerlink clean`; ListAgents tekrar |
 | `peerlink: command not found` | `~/.local/bin` PATH'te değil | `~/.local/bin/peerlink` tam yol ya da `python3 ~/.peerlink/peerlink/relay.py` |
-| `SendMessage` başarılı ama cevap yok | alıcı oturum farklı izin modunda, mesaj onay bekliyor ya da reddedildi | sessizliği onay sayma; kullanıcıya söyle, karşı taraf mesajı görmüş olmayabilir |
+| `SendMessage` başarılı ama cevap yok | alıcı oturum farklı izin modunda, mesaj onay bekliyor ya da reddedildi | peerlink 0.6+ her iki makinede ise alıcının "tutuldu / reddedildi / süresi doldu / düştü" makbuzu sana bildirim olarak gelir; gelmediyse (eski sürüm: `peerlink update`) sessizliği onay sayma, kullanıcıya söyle. Normal teslimde makbuz yoktur, "okundu" bilgisi diye bir şey yok |
 | `send`: "tek eşleşme yok" | ad belirsiz ya da yanlış | `peerlink who --host <IP>` ile tam adı al; adsız oturumlar `session-<pid>` |
 | doctor: yerel oturum 0 | bu makinede Claude Code oturumu yok | sen yazabilirsin, sana yazılamaz; sorun değil |
 | `claude --version` test edilenden farklı | yeni Claude Code | çalışıyorsa önemseme; bozulduysa repo'daki `scripts/probe_listener.py` ile protokolü yeniden doğrula |

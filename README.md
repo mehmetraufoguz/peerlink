@@ -21,7 +21,9 @@ oturum için yerel bir **proxy oturum** süreci başlatır. Proxy, Claude Code'u
 (`~/.claude/sessions/`) gerçek bir oturum gibi kaydolur ve `/tmp/cc-socks/<pid>.sock` üzerinde dinler.
 Proxy'ye yazılan çerçeve HTTP ile karşı relay'e gider; karşı relay onu hedef oturumun socket'ine
 native protokolle teslim eder. Teslimatta `from` alanı, gönderenin karşı taraftaki proxy'sine yeniden
-yazılır; cevap bu sayede aynı yoldan döner. Proxy'ler hedefin idle/busy durumunu da aynalar.
+yazılır; cevap bu sayede aynı yoldan döner. Aynı yoldan alıcının makbuzları da döner: mesaj alıcıda
+onay için tutulursa, reddedilirse, süresi dolarsa ya da düşerse gönderen Claude bunu native olarak görür
+(normal teslimde makbuz yoktur). Proxy'ler hedefin idle/busy durumunu da aynalar.
 
 ## Hızlı başlangıç (iki makine)
 

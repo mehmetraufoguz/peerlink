@@ -2,7 +2,7 @@
 
 Claude Code 2.1.296, macOS. Resmi belge yalnızca `CLAUDE_CODE_MESSAGING_SOCKET`,
 `CLAUDE_CODE_MESSAGING_TOKEN` ve ilk satırın `{"type":"auth","token":...}` olduğunu söyler.
-Gerisi `scripts/probe_listener.py` ile yakalandı.
+Gerisi `scripts/probe_listener.py` ile yakalandı; kontrol çerçeveleri 2.1.296 ve 2.1.321 binary'lerinden okundu.
 
 ## Kayıt defteri
 
@@ -40,5 +40,61 @@ yazar ve bağlantıyı kapatır. Ack beklemez.
 - Alıcı, token eşleşmezse sessizce düşürür (cevap yok).
 - Alıcı Claude, cevap vermek için `from` özniteliğini `to` olarak kullanır; bu yüzden relay, teslimatta
   `from` ve `from-name` değerlerini karşı taraftaki proxy'ye göre yeniden yazar.
-- Binary'de görülen diğer çerçeve türü: `type:"control"` (içeriği incelenmedi).
 - `msg_id` tekrarları alıcı tarafında "duplicate" olarak düşürülebilir; relay orijinal `msg_id`'yi korur.
+
+## Kontrol çerçeveleri (`type:"control"`)
+
+Aşağıdakiler Claude Code 2.1.296 ve 2.1.321 binary'lerinin okunmasından çıkarıldı (canlı yakalanmadı).
+`peer_message_status` 2.1.296'da zaten var. Çerçeve `{"type":"control","action":...}` biçimindedir, auth satırından
+sonra bir mesaj gibi yazılır.
+
+### `peer_message_status` (alıcı -> gönderen): relay destekler
+
+Alıcı oturum, bir mesajı teslim etmeyip beklettiğinde ya da düşürdüğünde, mesajın `from` adresine makbuz yazar.
+Gönderen Claude bunu "mesajın alıcıda onay bekliyor / reddedildi / süresi doldu / düştü" bildirimi olarak gösterir.
+Koddan okunduğu kadarıyla normal bir teslimde makbuz yoktur ("okundu/görüldü" diye bir durum yok); yalnızca
+tutma, ret ve düşme anlatılır. Canlı doğrulanmadı.
+
+```
+{"type":"control","action":"peer_message_status","status":"held","reason":"<insan okur metin>",
+ "from":"uds:<alıcının socket'i>","orig_msg_id":"<gönderenin msg_id'si>", "msgV":1,"msg_id":"<uuid>"}
+```
+
+| `status` | Anlamı |
+|---|---|
+| `held` | Alıcının kullanıcısı onaylayana ya da ayar değişene dek tutuluyor (izin modu uyuşmazlığı veya `crossSessionInbound: hold`) |
+| `delivered` | Daha önce tutulan mesaj onaylandı ve bırakıldı (yalnızca `held` sonrası; normal teslimde gönderilmez) |
+| `denied` | Alıcının kullanıcısı reddetti |
+| `expired` | Onay süresi doldu (`dialogExpiry`, varsayılan 5 dk); `status_detail:"refused"` ise `refused` sayılır |
+| `refused` | Alıcıda özellik kapalı ya da `crossSessionInbound: refuse` |
+| `dropped` | Alıcının inbox'ı düşürdü (hız sınırı, tekrar, döngü, dolu kuyruk); ek alanlar: `drop_reason` (örn. `queue-full`), `dropped_msg_ids` |
+
+- Gönderen, `orig_msg_id`'yi son 200 gönderisiyle eşleştirir; eşleşmeyeni log'a yazıp yok sayar. Bu yüzden relay
+  `msg_id`'yi hiç değiştirmez.
+- Alıcı makbuzu yalnızca `from` adresi kendi socket'iyle aynı dizindeyse (ya da beyaz listedeki bir `cc-socks`
+  dizininde `<pid>.sock` biçimindeyse) yazar; relay'in proxy yolları bunu sağlar.
+- **pid kısıtı:** alıcı, mesajı getiren bağlantının pid'ini (macOS `LOCAL_PEERPID`, Linux `SO_PEERCRED`) kaydeder ve
+  makbuzu yazarken `from` socket'ini dinleyen sürecin pid'inin AYNI olmasını ister; değilse yazmaz
+  (`wrong-endpoint`). Bu yüzden relay teslimatı kendisi yapmaz: gönderenin proxy sürecine yaptırır
+  (`peerlink_deliver`, aşağıda). macOS'ta pid yalnızca bağlantı açıkken okunabildiğinden (Claude Code'un kendi
+  istemcisi bağlantıyı 150 ms açık tutar) `deliver_local` de kapatmadan önce 150 ms bekler.
+- Relay yolu: alıcı makbuzu proxy'ye yazar -> proxy `POST /control` ile karşı relay'e iletir -> karşı relay,
+  gönderenin yerel temsilcisi (alıcının proxy'si) üzerinden asıl gönderene bırakır. `from` alıcının proxy yoluna yeniden
+  yazılır; yalnızca bilinen alanlar (`status`, `status_detail`, `reason`, `orig_msg_id`, `drop_reason`,
+  `dropped_msg_ids`) iletilir.
+
+### `peerlink_deliver` (relay -> proxy, peerlink'e özgü)
+
+Claude Code bilmez. Relay, çerçeveyi alıcıya kendisi yazmak yerine `{"type":"peerlink_deliver","target_pid":N,"frame":{...}}`
+satırını (proxy'nin auth satırıyla) proxy'nin socket'ine yazar; proxy çerçeveyi alıcıya kendi sürecinden teslim edip
+`{"ok":true}` ya da `{"ok":false,"error":...}` döner. Proxy'ye ulaşılamazsa relay doğrudan teslime düşer (mesaj gider,
+makbuz ulaşmayabilir).
+
+### Gözlenen ama relay'in taşımadığı eylemler
+
+- `notify_when_idle` (isteyen -> izlenen) ve `peer_idle_notice` (izlenen -> isteyen): "bu oturum boşa düşünce bir kez
+  haber ver". `peerFeatures` içinde `notify_idle` varsa kullanılır; proxy'ler bunu ilan etmez, bu yüzden uzak
+  oturumlar için Claude bu aboneliği hiç denemez. Yapılacaksa aynı pid kısıtı geçerlidir.
+- `artifact_replies_yielded` (`artifact_yield` özelliği), `rename` (`{"action":"rename","name":...}`).
+
+Relay `peer_message_status` dışındaki her `control` çerçevesini yok sayar ve loglar.

@@ -7,8 +7,11 @@ Bağımlılık yok, Python 3.9+. Çalıştır: `python3 -m peerlink <komut>` vey
   değişince `scripts/probe_listener.py` ile yeniden doğrula.
 - `relay.py` içindeki `proxy` alt komutu relay tarafından `sys.executable <dosya> proxy ...` ile spawn edilir;
   modül kendi içinde kalmalı (relative import ekleme).
-- Testler gerçek oturum gerektirmez: `scripts/roundtrip_test.py` iki sahte oturum (`probe_listener.py`) ve
-  loopback relay ile gidiş-dönüş doğrular. Çalıştırma adımları `docs/TESTING.md`.
+- Testler gerçek oturum gerektirmez: `python3 scripts/receipt_test.py` izole (geçici dizin) relay + sahte oturumlarla
+  mesaj ve makbuz yollarını doğrular, çalışan relay'e dokunmaz; değişiklikten sonra bunu çalıştır.
+  `scripts/roundtrip_test.py` elle gidiş-dönüş içindir. Adımlar `docs/TESTING.md`.
+- Alıcı Claude makbuzu/cevabı yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynı pid ise yazar:
+  alıcıya teslimatı daima `from`'daki proxy süreci yapmalı (`deliver_via_proxy`), relay sürecinin kendisi değil.
 - Skill: `skills/peerlink/SKILL.md`; `install.sh` bunu `~/.claude/skills/` altına symlink'ler. Skill `npx skills add` ile
   tek başına da kurulabilir; `skills/peerlink/scripts/` içindeki betikler repo'nun geri kalanına bağımlı olmamalı
   (kod yoksa `bootstrap.sh` URL'sinden kurarlar).

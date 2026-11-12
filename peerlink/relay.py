@@ -9,6 +9,9 @@ Böylece uzak oturumlar ListAgents'ta "<etiket>/<isim>" olarak görünür ve Sen
 normal şekilde yazılabilir. Proxy socket'ine gelen çerçeve HTTP ile karşı relay'e gider;
 karşı relay onu gerçek oturumun Unix socket'ine native protokolle teslim eder.
 Cevaplar aynı yolu ters yönde izler (from alanı her iki tarafta proxy yoluna yeniden yazılır).
+Alıcı Claude'un makbuzları (peer_message_status: tutuldu / reddedildi / süresi doldu / düştü) da öyle: alıcı onları
+`from` olarak gördüğü proxy'ye yazar, proxy karşı relay'e iletir, orada asıl göndericiye bırakılır. Alıcı makbuzu
+yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynıysa yazdığından, teslimatı hep o proxy yapar.
 
 Komutlar:
   peerlink up [-d] relay'i başlat (-d: arka planda, log ~/.peerlink.log)
@@ -34,11 +37,16 @@ güvendiğin LAN'da kullan; istersen önüne bir TLS reverse proxy koy.
 import argparse, glob, hashlib, http.client, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
-SESS_DIR = os.path.expanduser("~/.claude/sessions")
-SOCK_DIR = "/tmp/cc-socks"
+# Gerçek Claude Code bu yolları sabit kullanır; ortam değişkenleri yalnızca testlerin gerçek kayıt defterine
+# dokunmadan izole çalışması içindir (scripts/receipt_test.py).
+SESS_DIR = os.environ.get("PEERLINK_SESS_DIR") or os.path.expanduser("~/.claude/sessions")
+SOCK_DIR = os.environ.get("PEERLINK_SOCK_DIR") or "/tmp/cc-socks"
 PROXY_MARK = "peerlinkProxy"
+PROXY_DELIVER = "peerlink_deliver"  # relay -> proxy iç çerçevesi: "bu çerçeveyi sen teslim et"
+RECEIPT_ACTION = "peer_message_status"
+RECEIPT_STATUSES = {"held", "denied", "expired", "delivered", "refused", "dropped"}
 SECRET_HEADER = "X-Peerlink-Secret"
 CONFIG_PATH = os.path.expanduser("~/.config/peerlink/config.json")
 PID_PATH = os.path.expanduser("~/.config/peerlink/relay.pid")
@@ -124,6 +132,10 @@ def deliver_local(target: dict, frame: dict):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5)
     s.connect(target["sock"])
     s.sendall((json.dumps({"type": "auth", "token": token}) + "\n" + json.dumps(frame) + "\n").encode())
+    # macOS'ta alıcı bağlanan sürecin pid'ini (LOCAL_PEERPID) yalnızca bağlantı açıkken okuyabilir; Claude Code'un
+    # kendi istemcisi de bu yüzden bağlantıyı 150 ms açık tutar. Kapatırsak pid okunamaz ve alıcının
+    # makbuz/cevap doğrulaması bazen yapılır bazen yapılmaz (zamanlamaya bağlı).
+    if sys.platform == "darwin": time.sleep(0.15)
     s.close()
 
 
@@ -141,6 +153,46 @@ def rewrite_from(content: str, new_from_path: str, new_from_name: str) -> str:
     content = re.sub(r'from="uds:[^"]*"', f'from="uds:{new_from_path}"', content, count=1)
     content = re.sub(r'from-name="[^"]*"', f'from-name="{new_from_name}"', content, count=1)
     return content
+
+
+class ProxyRefused(Exception):
+    pass
+
+
+def deliver_via_proxy(px: dict, target_pid: int, frame: dict, timeout=8):
+    """Çerçeveyi, gönderenin `from` adresini (proxy socket'i) tutan proxy sürecine teslim ettirir.
+
+    Alıcı Claude makbuzu/cevabı `from`'a yazarken, mesajı kendisine getiren bağlantının pid'i ile `from`
+    socket'ini dinleyen pid'in aynı olmasını ister (expectPeerPid; uyuşmazsa "wrong-endpoint" ile yazmaz).
+    Teslimatı relay süreci yapsa dinleyen proxy ile bağlanan relay farklı pid olur ve makbuzlar reddedilirdi.
+    Proxy `{"ok": false}` dönerse ProxyRefused fırlatır (tekrar denenmez); bağlantı/zaman aşımı hatası OSError."""
+    token = read_token(px["pid"], px["sock"])
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(timeout)
+    try:
+        s.connect(px["sock"])
+        s.sendall((json.dumps({"type": "auth", "token": token}) + "\n" +
+                   json.dumps({"type": PROXY_DELIVER, "target_pid": target_pid, "frame": frame}) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk: raise OSError("proxy yanıt vermeden kapandı")
+            buf += chunk
+        r = json.loads(buf.split(b"\n", 1)[0])
+    finally:
+        s.close()
+    if not r.get("ok"): raise ProxyRefused(r.get("error", "proxy teslim etmedi"))
+
+
+def sanitize_receipt(f):
+    """Alıcı Claude'un `peer_message_status` çerçevesinden yalnızca bilinen alanları al; başka bir şeyi iletme."""
+    if not isinstance(f, dict) or f.get("action") != RECEIPT_ACTION or f.get("status") not in RECEIPT_STATUSES:
+        return None
+    out = {"action": RECEIPT_ACTION, "status": f["status"]}
+    for k in ("status_detail", "reason", "orig_msg_id", "drop_reason"):
+        if isinstance(f.get(k), str): out[k] = f[k][:500]
+    if isinstance(f.get("dropped_msg_ids"), list):
+        out["dropped_msg_ids"] = [x[:100] for x in f["dropped_msg_ids"] if isinstance(x, str)][:50]
+    return out
 
 
 def find_session(sessions, needle: str):
@@ -204,7 +256,8 @@ class FakePeer:
             except FileNotFoundError: pass
 
     def frames(self):
-        """Yield every authenticated frame received."""
+        """Yield (frame, conn) for every authenticated frame received. conn bağlantı kapanana dek açıktır;
+        relay'in iç çerçevesine (PROXY_DELIVER) yanıt yazmak için kullanılır."""
         while True:
             conn, _ = self.srv.accept(); conn.settimeout(5)
             buf, authed = b"", False
@@ -222,7 +275,7 @@ class FakePeer:
                             authed = obj.get("token") == self.token
                             if not authed: log("proxy: bad token, dropping connection"); break
                             continue
-                        if authed: yield obj
+                        if authed: yield obj, conn
             except socket.timeout:
                 pass
             finally:
@@ -255,17 +308,48 @@ def cmd_proxy(a):
             time.sleep(a.interval)
     threading.Thread(target=mirror, daemon=True).start()
 
-    for frame in peer.frames():
+    def origin_of(sender_sock):
+        sender = next((s for s in local_sessions() if s["sock"] == sender_sock), None)
+        return {"host": a.local_host, "port": a.local_port, "pid": sender["pid"] if sender else None,
+                "name": sender["name"] if sender else "unknown", "label": a.label}
+
+    def forward_user(frame):
+        content = frame["message"]["content"]
+        m = re.search(r'from="uds:([^"]+)"', content)
+        body = {"to_pid": a.remote_pid, "content": content, "msg_id": frame.get("msg_id"),
+                "origin": origin_of(m.group(1) if m else frame.get("from", "").removeprefix("uds:"))}
+        r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/deliver", body, timeout=15)
+        log(f"forwarded {str(frame.get('msg_id', '?'))[:8]} from '{body['origin']['name']}' -> remote pid {a.remote_pid}: {r}")
+
+    def forward_receipt(frame):
+        """Gerçek alıcı Claude'un makbuzu (peer_message_status: tutuldu/reddedildi/süresi doldu/düştü/bırakıldı)
+        bu proxy'nin socket'ine gelir; asıl göndericiye ulaşması için karşı relay'e iletilir."""
+        f = sanitize_receipt(frame)
+        if f is None:
+            log(f"control çerçevesi yok sayıldı: action={frame.get('action')!r} status={frame.get('status')!r}"); return
+        body = {"to_pid": a.remote_pid, "frame": f, "origin": origin_of(str(frame.get("from", "")).removeprefix("uds:"))}
+        r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/control", body, timeout=15)
+        log(f"receipt {f['status']} for {f.get('orig_msg_id', '?')[:8]} from '{body['origin']['name']}' -> remote pid {a.remote_pid}: {r}")
+
+    def deliver_for_relay(req, conn):
+        """Relay, çerçeveyi bizim üzerimizden teslim ettirir: bağlanan süreç ile `from` socket'ini dinleyen süreç aynı pid olsun."""
         try:
-            content = frame["message"]["content"]
-            m = re.search(r'from="uds:([^"]+)"', content)
-            sender_sock = m.group(1) if m else frame.get("from", "").removeprefix("uds:")
-            sender = next((s for s in local_sessions() if s["sock"] == sender_sock), None)
-            body = {"to_pid": a.remote_pid, "content": content, "msg_id": frame.get("msg_id"),
-                    "origin": {"host": a.local_host, "port": a.local_port, "pid": sender["pid"] if sender else None,
-                               "name": sender["name"] if sender else "unknown", "label": a.label}}
-            r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/deliver", body)
-            log(f"forwarded {str(frame.get('msg_id', '?'))[:8]} from '{body['origin']['name']}' -> remote pid {a.remote_pid}: {r}")
+            target = next((s for s in local_sessions() if s["pid"] == req.get("target_pid")), None)
+            if not target: raise RuntimeError("target session not found")
+            deliver_local(target, req["frame"])
+            reply = {"ok": True}
+        except Exception as e:
+            reply = {"ok": False, "error": str(e)}
+        try: conn.sendall((json.dumps(reply) + "\n").encode())
+        except OSError: pass
+
+    for frame, conn in peer.frames():
+        try:
+            t = frame.get("type")
+            if t == PROXY_DELIVER: deliver_for_relay(frame, conn)
+            elif t == "control": forward_receipt(frame)
+            elif t == "user": forward_user(frame)
+            else: log(f"bilinmeyen çerçeve türü yok sayıldı: {t!r}")
         except Exception as e:
             log("forward failed:", e)
 
@@ -322,10 +406,9 @@ class Relay:
                             p.terminate(); self.proxies.pop(key, None); log(f"removed proxy {key}")
             time.sleep(self.a.interval)
 
-    def deliver(self, body):
-        target = next((s for s in local_sessions() if s["pid"] == body["to_pid"]), None)
-        if not target: return {"ok": False, "error": "target session not found"}
-        o = body["origin"]
+    def reply_origin(self, o):
+        """Uzak göndericinin yerel temsilcisi: (from yolu, from adı, proxy oturumu | None). Alıcı Claude cevabı ve
+        makbuzu bu yola yazar; proxy yoksa (henüz doğmadı) cevap yolu olmayan sahte bir yol kullanılır."""
         px = None
         if o.get("pid") is not None and o.get("host"):
             label = o.get("label", o["host"])
@@ -336,9 +419,40 @@ class Relay:
                 time.sleep(0.1)
         from_path = px["sock"] if px else f"{SOCK_DIR}/peerlink-noreply.sock"
         from_name = self.proxy_name(o.get("label", o.get("host") or "remote"), o["name"])
+        return from_path, from_name, px
+
+    @staticmethod
+    def hand_over(target, px, frame):
+        """Çerçeveyi alıcı oturuma ilet. Mümkünse `from` socket'ini tutan proxy süreci bağlansın (bkz. deliver_via_proxy);
+        proxy'ye ulaşılamazsa doğrudan teslim edilir (mesaj gider, ama alıcının makbuzları reddedilebilir)."""
+        if px:
+            try:
+                return deliver_via_proxy(px, target["pid"], frame)
+            except ProxyRefused:
+                raise
+            except Exception as e:
+                log(f"proxy üzerinden teslim edilemedi ({e}); doğrudan teslim ediliyor, makbuzlar ulaşmayabilir")
+        deliver_local(target, frame)
+
+    def deliver(self, body):
+        target = next((s for s in local_sessions() if s["pid"] == body["to_pid"]), None)
+        if not target: return {"ok": False, "error": "target session not found"}
+        from_path, from_name, px = self.reply_origin(body["origin"])
         content = rewrite_from(body["content"], from_path, from_name)
-        deliver_local(target, make_frame(content, from_path, body.get("msg_id")))
+        self.hand_over(target, px, make_frame(content, from_path, body.get("msg_id")))
         log(f"delivered to '{target['name']}' (pid {target['pid']}) from {from_name}")
+        return {"ok": True, "delivered_to": target["name"]}
+
+    def control(self, body):
+        """Uzak alıcının makbuzunu (peer_message_status) yerel göndericiye ilet; orig_msg_id relay boyunca
+        korunduğu için Claude makbuzu kendi gönderdiği mesajla eşleştirir."""
+        target = next((s for s in local_sessions() if s["pid"] == body["to_pid"]), None)
+        if not target: return {"ok": False, "error": "target session not found"}
+        f = sanitize_receipt(body.get("frame"))
+        if f is None: return {"ok": False, "error": "unsupported control frame"}
+        from_path, from_name, px = self.reply_origin(body["origin"])
+        self.hand_over(target, px, {"msgV": 1, "msg_id": str(uuid.uuid4()), "type": "control", **f, "from": f"uds:{from_path}"})
+        log(f"receipt {f['status']} for {f.get('orig_msg_id', '?')[:8]} delivered to '{target['name']}' (pid {target['pid']}) from {from_name}")
         return {"ok": True, "delivered_to": target["name"]}
 
     def serve(self):
@@ -367,8 +481,8 @@ class Relay:
                 if not self._auth(): return
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
-                if self.path == "/deliver":
-                    try: return self._json(200, relay.deliver(body))
+                if self.path in ("/deliver", "/control"):
+                    try: return self._json(200, (relay.deliver if self.path == "/deliver" else relay.control)(body))
                     except Exception as e: return self._json(500, {"ok": False, "error": str(e)})
                 self._json(404, {"error": "not found"})
 

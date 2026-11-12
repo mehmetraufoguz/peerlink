@@ -1,7 +1,28 @@
 # Test
 
-Gerçek Claude oturumu gerekmez. İki sahte oturum ve loopback relay ile gidiş-dönüş doğrulanır.
-Tüm komutlar repo kökünden.
+Gerçek Claude oturumu gerekmez. Tüm komutlar repo kökünden.
+
+## Otomatik: makbuz dönüş yolu
+
+```bash
+python3 scripts/receipt_test.py        # çıkış kodu 0 = hepsi geçti, ~5 sn
+```
+
+Relay, proxy'ler ve iki sahte oturum geçici bir dizinde (`PEERLINK_SESS_DIR`, `PEERLINK_SOCK_DIR`) çalışır; gerçek
+`~/.claude/sessions`, `/tmp/cc-socks`, `~/.config/peerlink` ve çalışan relay'e dokunulmaz. Sahte alıcı gerçek Claude'un
+makbuz davranışını taklit eder, pid kısıtı dahil. Doğrular: `held`→`delivered`, `denied`, `dropped` (+`dropped_msg_ids`)
+makbuzları göndericiye ulaşır; cevap yolu çalışır; teslimatı `from` socket'ini tutan proxy yapar; makbuz olmayan
+`control` çerçeveleri iletilmez. Test teslimatı relay'e geri çevirirsen (örn. `hand_over` içinde `if px:` → `if False:`)
+pid kısıtı denetiminde ve makbuz beklemede düşmelidir; düşmüyorsa test bir şey ölçmüyordur.
+
+Gerçek Claude ile elle doğrulama: alıcı oturumu `claude --settings '{"crossSessionInbound":"hold"}'` ile başlat,
+diğer makinedeki bir oturumdan `SendMessage` ile yaz; gönderen oturumda "mesaj alıcıda tutuluyor" bildirimi çıkmalı.
+Alıcı `crossSessionInbound: refuse` ise `refused`, 5 dk onaylanmazsa `expired` gelir. İki makinede de `peerlink update`.
+
+## Elle: iki sahte oturum ve loopback relay
+
+Gidiş-dönüş akışını gözle görmek için. Bu akış gerçek `~/.claude/sessions` ve `/tmp/cc-socks` dizinlerini kullanır;
+makinede çalışan bir relay varsa 7437 çakışır (`--port` ver) ve sahte oturumlar eşlere görünür.
 
 ```bash
 # 1) relay, kendi kendine eş (loopback)
