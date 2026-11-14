@@ -21,6 +21,8 @@ macOS, Linux ve Windows desteklenir.
 - Kurulum betikleri (`install.sh` / `install.ps1`, `bootstrap.*`) yalnızca kurar (komut + skill) ve argüman almaz;
   makineleri bağlamak ayrı ve etkileşimli: `peerlink setup` (ad, gizli anahtar, karşı IP sorar). Anahtar komut satırına
   yazdırılmaz.
+- `bootstrap.ps1` BOM'suz kalmalı: `irm` ile metin olarak çalıştırılır ve baştaki BOM ilk satırı yorum olmaktan çıkarıp
+  ayrıştırma hatası verir. `install.ps1` ise dosyadan çalışır ve BOM'lu olmalı (Windows PowerShell 5.1 BOM'suz dosyayı ANSI okur).
 - Skill: `skills/peerlink/SKILL.md`; `install.sh` bunu `~/.claude/skills/` altına symlink'ler (Windows: junction). Skill `npx skills add` ile
   tek başına da kurulabilir; `skills/peerlink/scripts/` içindeki betikler repo'nun geri kalanına bağımlı olmamalı
   (kod yoksa `bootstrap.sh` URL'sinden kurarlar).

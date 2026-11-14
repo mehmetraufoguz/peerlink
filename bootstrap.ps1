@@ -1,4 +1,4 @@
-﻿# Tek komutla kurulum (Windows): repoyu ~\.peerlink altına indirir (varsa günceller) ve install.ps1'i çalıştırır.
+# Tek komutla kurulum (Windows): repoyu ~\.peerlink altına indirir (varsa günceller) ve install.ps1'i çalıştırır.
 #
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.ps1)))
 #
