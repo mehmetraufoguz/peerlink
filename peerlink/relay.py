@@ -4,10 +4,11 @@ peerlink — Claude Code oturumlarını LAN üzerinden birbirine bağlayan relay
 
 Her makinede bir relay çalışır. Relay, eş makinelerdeki oturumları periyodik olarak sorar
 ve her uzak oturum için YEREL bir "proxy oturum" (sahte peer) kaydeder:
-    ~/.claude/sessions/<proxy-pid>.json  +  /tmp/cc-socks/<proxy-pid>.sock
+    ~/.claude/sessions/<proxy-pid>.json  +  /tmp/cc-socks/<proxy-pid>.sock   (macOS, Linux: Unix socket)
+                                         +  \\\\.\\pipe\\LOCAL\\cc-msg-<hex>        (Windows: named pipe)
 Böylece uzak oturumlar ListAgents'ta "<etiket>/<isim>" olarak görünür ve SendMessage ile
-normal şekilde yazılabilir. Proxy socket'ine gelen çerçeve HTTP ile karşı relay'e gider;
-karşı relay onu gerçek oturumun Unix socket'ine native protokolle teslim eder.
+normal şekilde yazılabilir. Proxy uç noktasına gelen çerçeve HTTP ile karşı relay'e gider;
+karşı relay onu gerçek oturumun uç noktasına (socket / pipe) native protokolle teslim eder.
 Cevaplar aynı yolu ters yönde izler (from alanı her iki tarafta proxy yoluna yeniden yazılır).
 Alıcı Claude'un makbuzları (peer_message_status: tutuldu / reddedildi / süresi doldu / düştü) da öyle: alıcı onları
 `from` olarak gördüğü proxy'ye yazar, proxy karşı relay'e iletir, orada asıl göndericiye bırakılır. Alıcı makbuzu
@@ -16,7 +17,8 @@ yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynıysa 
 Komutlar:
   peerlink up [-d] relay'i başlat (-d: arka planda, log ~/.peerlink.log)
   peerlink down    relay'i durdur;  peerlink restart  config değişince
-  peerlink autostart on|off|status   oturum açılışında otomatik başlat (macOS launchd)
+  peerlink autostart on|off|status   oturum açılışında otomatik başlat (macOS launchd, Linux systemd --user,
+                   Windows Başlangıç klasörü)
   peerlink update  git pull + kurulumu yenile + relay'i yeniden başlat
   peerlink peer add|rm|ls  eş makineler;  peerlink label [ad];  peerlink secret [--generate];  peerlink config
                    (config değişince relay çalışıyorsa kendiliğinden yeniden başlar)
@@ -34,15 +36,18 @@ CLI argümanları dosyayı, PEERLINK_SECRET ortam değişkeni secret alanını g
 Güvenlik: paylaşılan gizli anahtar (X-Peerlink-Secret başlığı). HTTP düz metin — yalnızca
 güvendiğin LAN'da kullan; istersen önüne bir TLS reverse proxy koy.
 """
-import argparse, glob, hashlib, http.client, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.parse, uuid
+import argparse, glob, hashlib, http.client, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 # Gerçek Claude Code bu yolları sabit kullanır; ortam değişkenleri yalnızca testlerin gerçek kayıt defterine
 # dokunmadan izole çalışması içindir (scripts/receipt_test.py).
 SESS_DIR = os.environ.get("PEERLINK_SESS_DIR") or os.path.expanduser("~/.claude/sessions")
-SOCK_DIR = os.environ.get("PEERLINK_SOCK_DIR") or "/tmp/cc-socks"
+SOCK_DIR = os.environ.get("PEERLINK_SOCK_DIR") or "/tmp/cc-socks"  # yalnızca Unix; Windows'ta named pipe adları kullanılır
 PROXY_MARK = "peerlinkProxy"
 PROXY_DELIVER = "peerlink_deliver"  # relay -> proxy iç çerçevesi: "bu çerçeveyi sen teslim et"
 RECEIPT_ACTION = "peer_message_status"
@@ -63,12 +68,307 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+def read_json(path):
+    # Claude Code kayıtları UTF-8; Windows'ta open() varsayılanı ANSI kod sayfası olduğundan açıkça belirt
+    with open(path, encoding="utf-8-sig") as f:  # -sig: PowerShell 5.1 'Set-Content -Encoding UTF8' BOM yazar
+        return json.load(f)
+
+
+def write_json(path, obj, **kw):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, **kw)
+
+
+def private_file(path):
+    """Dosyayı yalnızca sahibine aç. Windows'ta ~/.claude ve ~/.config zaten kullanıcı profilinde (ACL ile kullanıcıya
+    özel), POSIX mod bitleri bir şey yapmaz; yine de hata vermesin."""
+    if not IS_WIN:
+        os.chmod(path, 0o600)
+
+
+# ---------------------------------------------------------------- platform layer
+# relay.py tek dosya kalmalı (proxy alt süreci bu dosyayı doğrudan çalıştırır, bkz. CLAUDE.md): işletim sistemine bağlı
+# her şey bu bölümde toplanır. Geri kalan kod yalnızca şu arayüzleri kullanır:
+#   IPC       ipc_endpoint(pid), ipc_listen(path) -> Listener.accept() -> Conn, ipc_connect(path, timeout) -> Conn,
+#             peer_pid(conn)       Conn: sendall / recv / settimeout / close
+#   Süreç     pid_alive, proc_start, pid_domain, kill_pid, find_relay_pids, detached_popen_kwargs, child_popen_kwargs
+#   Servis    SERVICE (Launchd | Systemd | WindowsStartup | None): installed / supervised / active / install / start / stop / remove
+# Taşıma: macOS/Linux'ta Unix socket; Windows'ta Claude Code `\\.\pipe\LOCAL\cc-msg-<hex>` named pipe kullanır.
+if IS_WIN:
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _H = wintypes.HANDLE
+    _INVALID = ctypes.c_void_p(-1).value
+    _P = ctypes.POINTER
+
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p), ("bInheritHandle", wintypes.BOOL)]
+
+    def _sig(fn, restype, *argtypes):
+        fn.restype, fn.argtypes = restype, list(argtypes)
+
+    _sig(_k32.CreateNamedPipeW, _H, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+         wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p)
+    _sig(_k32.ConnectNamedPipe, wintypes.BOOL, _H, ctypes.c_void_p)
+    _sig(_k32.CreateFileW, _H, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+         wintypes.DWORD, _H)
+    _sig(_k32.WaitNamedPipeW, wintypes.BOOL, wintypes.LPCWSTR, wintypes.DWORD)
+    _sig(_k32.ReadFile, wintypes.BOOL, _H, ctypes.c_void_p, wintypes.DWORD, _P(wintypes.DWORD), ctypes.c_void_p)
+    _sig(_k32.WriteFile, wintypes.BOOL, _H, ctypes.c_void_p, wintypes.DWORD, _P(wintypes.DWORD), ctypes.c_void_p)
+    _sig(_k32.PeekNamedPipe, wintypes.BOOL, _H, ctypes.c_void_p, wintypes.DWORD, _P(wintypes.DWORD), _P(wintypes.DWORD),
+         _P(wintypes.DWORD))
+    _sig(_k32.CloseHandle, wintypes.BOOL, _H)
+    _sig(_k32.GetNamedPipeClientProcessId, wintypes.BOOL, _H, _P(wintypes.ULONG))
+    _sig(_k32.GetNamedPipeServerProcessId, wintypes.BOOL, _H, _P(wintypes.ULONG))
+    _sig(_k32.OpenProcess, _H, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _sig(_k32.GetExitCodeProcess, wintypes.BOOL, _H, _P(wintypes.DWORD))
+    _sig(_k32.GetProcessTimes, wintypes.BOOL, _H, _P(wintypes.FILETIME), _P(wintypes.FILETIME), _P(wintypes.FILETIME),
+         _P(wintypes.FILETIME))
+    _sig(_k32.LocalFree, ctypes.c_void_p, ctypes.c_void_p)
+    _sig(_adv.ConvertStringSecurityDescriptorToSecurityDescriptorW, wintypes.BOOL, wintypes.LPCWSTR, wintypes.DWORD,
+         _P(ctypes.c_void_p), ctypes.c_void_p)
+
+    _ERR_BROKEN_PIPE, _ERR_PIPE_BUSY, _ERR_PIPE_CONNECTED, _ERR_NOT_CONNECTED, _ERR_NOT_FOUND = 109, 231, 535, 233, 2
+    # Yalnızca oluşturan kullanıcı + SYSTEM + yöneticiler; varsayılan DACL "Everyone: okuma" verirdi.
+    _PIPE_SDDL = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)"
+
+    class _PipeConn:
+        """Named pipe ucu; socket benzeri arayüz. recv zaman aşımı PeekNamedPipe yoklamasıyla (overlapped I/O yok)."""
+
+        def __init__(self, h, server=False):
+            self.h, self.timeout, self.server, self._peer = h, None, server, None
+            p = wintypes.ULONG()  # öbür ucun pid'i: sunucu ucunda istemcininki, istemci ucunda dinleyicininki
+            if (_k32.GetNamedPipeClientProcessId if server else _k32.GetNamedPipeServerProcessId)(h, ctypes.byref(p)):
+                self._peer = p.value
+
+        def settimeout(self, t): self.timeout = t
+
+        def peer_pid(self): return self._peer
+
+        def sendall(self, data: bytes):
+            view = memoryview(data)
+            while len(view):
+                n = wintypes.DWORD()
+                buf = (ctypes.c_char * len(view)).from_buffer_copy(view)
+                if not _k32.WriteFile(self.h, buf, len(view), ctypes.byref(n), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                view = view[n.value:]
+
+        def recv(self, size: int) -> bytes:
+            deadline = None if self.timeout is None else time.monotonic() + self.timeout
+            while True:
+                avail = wintypes.DWORD()
+                if not _k32.PeekNamedPipe(self.h, None, 0, None, ctypes.byref(avail), None):
+                    err = ctypes.get_last_error()
+                    if err in (_ERR_BROKEN_PIPE, _ERR_NOT_CONNECTED): return b""  # karşı taraf kapattı
+                    raise ctypes.WinError(err)
+                if avail.value:
+                    buf = ctypes.create_string_buffer(min(size, avail.value)); n = wintypes.DWORD()
+                    if not _k32.ReadFile(self.h, buf, len(buf), ctypes.byref(n), None):
+                        err = ctypes.get_last_error()
+                        if err in (_ERR_BROKEN_PIPE, _ERR_NOT_CONNECTED): return b""
+                        raise ctypes.WinError(err)
+                    return buf.raw[:n.value]
+                if deadline is not None and time.monotonic() >= deadline: raise socket.timeout("timed out")
+                time.sleep(0.005)
+
+        def close(self):
+            if self.h is not None:
+                _k32.CloseHandle(self.h); self.h = None
+
+    class _PipeListener:
+        """Her zaman bir bekleyen pipe örneği tutar (bağlantı gelir gelmez bir sonrakini açar): örnekler arasında istemciler
+        ERROR_FILE_NOT_FOUND görmesin. accept ayrı iş parçacığında bloklanır; ana iş parçacığı Ctrl+C alabilsin diye
+        kuyruktan zaman aşımıyla okunur."""
+
+        def __init__(self, path):
+            self.path, self.q, self.closed = path, queue.Queue(), False
+            self._sd, self._sa = ctypes.c_void_p(), None
+            if _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(_PIPE_SDDL, 1, ctypes.byref(self._sd), None):
+                self._sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), self._sd.value, False)
+            self._pending = self._create(first=True)
+            threading.Thread(target=self._loop, daemon=True).start()
+
+        def _create(self, first=False):
+            # FIRST_PIPE_INSTANCE (0x80000): aynı adı başka bir süreç önceden almışsa başarısız ol
+            # PIPE_REJECT_REMOTE_CLIENTS (0x8): pipe ağdan (SMB) erişilemesin
+            h = _k32.CreateNamedPipeW(self.path, 3 | (0x00080000 if first else 0), 0x8, 255, 65536, 65536, 0,
+                                      ctypes.byref(self._sa) if self._sa else None)
+            if h in (None, _INVALID): raise ctypes.WinError(ctypes.get_last_error())
+            return h
+
+        def _loop(self):
+            while not self.closed:
+                h = self._pending
+                ok = _k32.ConnectNamedPipe(h, None) or ctypes.get_last_error() == _ERR_PIPE_CONNECTED
+                if self.closed:
+                    _k32.CloseHandle(h); return
+                try: self._pending = self._create()
+                except OSError as e:
+                    log("pipe örneği açılamadı:", e); time.sleep(1); self._pending = self._create()
+                if ok: self.q.put(_PipeConn(h, server=True))
+                else: _k32.CloseHandle(h)
+
+        def accept(self):
+            while True:
+                if self.closed: raise OSError("listener kapalı")
+                try: return self.q.get(timeout=0.5)
+                except queue.Empty: pass
+
+        def close(self):
+            self.closed = True  # bekleyen örnek daemon iş parçacığıyla süreç sonunda kapanır
+
+    def ipc_endpoint(pid=None):
+        return r"\\.\pipe\LOCAL\cc-msg-" + secrets.token_hex(16)  # Claude Code da rastgele 32 hex kullanır
+
+    def ipc_listen(path): return _PipeListener(path)
+
+    def ipc_connect(path, timeout=5):
+        deadline = time.monotonic() + timeout
+        while True:
+            h = _k32.CreateFileW(path, 0xC0000000, 0, None, 3, 0, None)  # GENERIC_READ|WRITE, OPEN_EXISTING
+            if h not in (None, _INVALID): return _PipeConn(h)
+            err = ctypes.get_last_error()
+            if err == _ERR_NOT_FOUND: raise FileNotFoundError(f"pipe yok: {path}")
+            if err != _ERR_PIPE_BUSY: raise ctypes.WinError(err)
+            left = int((deadline - time.monotonic()) * 1000)
+            if left <= 0: raise socket.timeout(f"pipe meşgul: {path}")
+            _k32.WaitNamedPipeW(path, min(left, 1000))
+
+    def peer_pid(conn): return conn.peer_pid()
+
+    def pid_alive(pid: int) -> bool:
+        # os.kill(pid, 0) Windows'ta süreci SONLANDIRIR (TerminateProcess); bu yüzden OpenProcess kullan.
+        h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h in (None, _INVALID): return ctypes.get_last_error() == 5  # erişim reddedildi = süreç var
+        try:
+            code = wintypes.DWORD()
+            return bool(_k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            _k32.CloseHandle(h)
+
+    def proc_start(pid: int) -> str:
+        """Windows: sürecin oluşturulma zamanı, FILETIME (100 ns) ondalık dizesi. Claude Code registry'sinde de böyle."""
+        h = _k32.OpenProcess(0x1000, False, pid)
+        if h in (None, _INVALID): return ""
+        try:
+            c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+            if not _k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)): return ""
+            return str((c.dwHighDateTime << 32) | c.dwLowDateTime)
+        finally:
+            _k32.CloseHandle(h)
+
+    def pid_domain() -> str: return "win32:" + socket.gethostname().lower()
+
+    def kill_pid(pid: int):
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)  # /T: proxy çocukları da
+
+    def find_relay_pids():
+        ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^pythonw?\\.exe$' -and "
+              "$_.CommandLine -match '(relay\\.py|-m peerlink).* up' -and $_.ProcessId -ne %d } | "
+              "ForEach-Object { $_.ProcessId }" % os.getpid())
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True).stdout.split()
+        return [int(x) for x in out if x.isdigit()]
+
+    _CREATE_NO_WINDOW, _DETACHED, _NEW_GROUP = 0x08000000, 0x00000008, 0x00000200
+
+    def child_popen_kwargs():
+        """Relay'in proxy çocukları: pencere açma, çıktı relay'in log'una aksın."""
+        kw = {"creationflags": _CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL}
+        try: sys.stdout.fileno(); kw.update(stdout=sys.stdout, stderr=subprocess.STDOUT)
+        except (AttributeError, OSError, ValueError): pass
+        return kw
+
+    def detached_popen_kwargs():
+        """`up -d`: konsoldan ve üst sürecin ömründen bağımsız."""
+        return {"creationflags": _DETACHED | _NEW_GROUP, "stdin": subprocess.DEVNULL}
+
+else:
+    import struct
+
+    class _SockListener:
+        def __init__(self, path):
+            self.path = path
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+            self.srv.bind(path); os.chmod(path, 0o600); self.srv.listen(16)
+
+        def accept(self):
+            conn, _ = self.srv.accept(); return conn
+
+        def close(self):
+            self.srv.close()
+            try: os.unlink(self.path)
+            except OSError: pass
+
+    def ipc_endpoint(pid=None): return f"{SOCK_DIR}/{pid or os.getpid()}.sock"
+
+    def ipc_listen(path): return _SockListener(path)
+
+    def ipc_connect(path, timeout=5):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(timeout)
+        try: s.connect(path)
+        except BaseException: s.close(); raise
+        return s
+
+    def peer_pid(conn):
+        """Bağlı Unix socket'in öbür ucundaki sürecin pid'i (macOS LOCAL_PEERPID, Linux SO_PEERCRED); alınamazsa None."""
+        try:
+            if IS_MAC: return struct.unpack("i", conn.getsockopt(0, 2, 4))[0]
+            return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, 17, 12))[0]
+        except (OSError, struct.error):
+            return None
+
+    def pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0); return True
+        except PermissionError:
+            return True  # başka kullanıcının süreci
+        except OSError:
+            return False
+
+    def proc_start(pid: int) -> str:
+        return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                              env={**os.environ, "TZ": "UTC"}).stdout.strip()
+
+    def pid_domain() -> str: return "darwin" if IS_MAC else "linux"
+
+    def kill_pid(pid: int): os.kill(pid, signal.SIGTERM)
+
+    def find_relay_pids():
+        out = subprocess.run(["pgrep", "-f", "relay.py up"], capture_output=True, text=True).stdout.split()
+        return [int(x) for x in out if x.isdigit() and int(x) != os.getpid()]
+
+    def child_popen_kwargs(): return {}
+
+    def detached_popen_kwargs(): return {"stdin": subprocess.DEVNULL, "start_new_session": True}
+
+
+NOREPLY_PATH = (r"\\.\pipe\LOCAL\cc-msg-peerlink-noreply" if IS_WIN else f"{SOCK_DIR}/peerlink-noreply.sock")
+KEY_START_FIELD = "procStartFt" if IS_WIN else "procStart"  # .key dosyasındaki süreç başlangıcı alanının adı
+
+
+def same_endpoint(a, b):
+    """Uç nokta adlarını karşılaştır (Windows pipe adları büyük/küçük harfe duyarsız)."""
+    return (a or "").lower() == (b or "").lower() if IS_WIN else a == b
+
+
+def install_term_handlers(fn):
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # SIGBREAK yalnızca Windows'ta (Ctrl+Break, konsol kapanışı)
+        sig = getattr(signal, name, None)
+        if sig is not None: signal.signal(sig, fn)
+
+
 # ---------------------------------------------------------------- config
 def load_config(path=None):
     p = path or CONFIG_PATH
     try:
-        with open(p) as f:
-            return json.load(f)
+        return read_json(p)
     except FileNotFoundError:
         return {}
     except Exception as e:
@@ -85,27 +385,11 @@ def resolve(a, cfg, key, default=None, env=None):
 
 
 # ---------------------------------------------------------------- registry helpers
-def proc_start(pid: int) -> str:
-    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                          env={**os.environ, "TZ": "UTC"}).stdout.strip()
-
-
-def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0); return True
-    except OSError:
-        return False
-
-
-def pid_domain() -> str:
-    return "darwin" if sys.platform == "darwin" else "linux"
-
-
 def local_sessions(include_proxies=False):
     out = []
     for p in glob.glob(f"{SESS_DIR}/*.json"):
         try:
-            r = json.load(open(p))
+            r = read_json(p)
         except Exception:
             continue
         if not pid_alive(int(r.get("pid", 0))):
@@ -118,25 +402,42 @@ def local_sessions(include_proxies=False):
     return out
 
 
+def remove_session_files(pid: int) -> int:
+    """Bir (proxy) oturumun registry + anahtar (+ Unix'te socket) dosyalarını sil. Windows'ta süreç TerminateProcess ile
+    sonlandırıldığında kendi temizliğini yapamaz; relay bu yüzden onun yerine siler. Silinen dosya sayısını döner."""
+    reg = f"{SESS_DIR}/{pid}.json"
+    try: sock = read_json(reg).get("messagingSocketPath")
+    except Exception: sock = None
+    files = [reg] + ([key_path_for(pid, sock)] if sock else []) + ([sock] if sock and not IS_WIN else [])
+    n = 0
+    for f in files:
+        try: os.unlink(f); n += 1
+        except OSError: pass
+    return n
+
+
 def key_path_for(pid: int, sock_path: str) -> str:
-    return f"{SESS_DIR}/{pid}.{hashlib.sha256(sock_path.encode()).hexdigest()}.key"
+    # Windows'ta Claude Code anahtar dosya adını küçük harfe çevrilmiş pipe yolunun sha256'sından üretir (gözlem)
+    ident = sock_path.lower() if IS_WIN else sock_path
+    return f"{SESS_DIR}/{pid}.{hashlib.sha256(ident.encode()).hexdigest()}.key"
 
 
 def read_token(pid: int, sock_path: str) -> str:
-    return json.load(open(key_path_for(pid, sock_path)))["peerToken"]
+    return read_json(key_path_for(pid, sock_path))["peerToken"]
 
 
 def deliver_local(target: dict, frame: dict):
-    """Native teslimat: auth satırı + çerçeve, alıcının Unix socket'ine."""
+    """Native teslimat: auth satırı + çerçeve, alıcının uç noktasına (Unix socket / named pipe)."""
     token = read_token(target["pid"], target["sock"])
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5)
-    s.connect(target["sock"])
-    s.sendall((json.dumps({"type": "auth", "token": token}) + "\n" + json.dumps(frame) + "\n").encode())
-    # macOS'ta alıcı bağlanan sürecin pid'ini (LOCAL_PEERPID) yalnızca bağlantı açıkken okuyabilir; Claude Code'un
-    # kendi istemcisi de bu yüzden bağlantıyı 150 ms açık tutar. Kapatırsak pid okunamaz ve alıcının
-    # makbuz/cevap doğrulaması bazen yapılır bazen yapılmaz (zamanlamaya bağlı).
-    if sys.platform == "darwin": time.sleep(0.15)
-    s.close()
+    s = ipc_connect(target["sock"], 5)
+    try:
+        s.sendall((json.dumps({"type": "auth", "token": token}) + "\n" + json.dumps(frame) + "\n").encode())
+        # Alıcı bağlanan sürecin pid'ini (macOS LOCAL_PEERPID, Windows GetNamedPipeClientProcessId) yalnızca bağlantı
+        # açıkken okuyabilir; Claude Code'un kendi istemcisi de bu yüzden bağlantıyı 150 ms açık tutar. Kapatırsak pid
+        # okunamaz ve alıcının makbuz/cevap doğrulaması bazen yapılır bazen yapılmaz (zamanlamaya bağlı).
+        if IS_MAC or IS_WIN: time.sleep(0.15)
+    finally:
+        s.close()
 
 
 def make_frame(content: str, from_path: str, msg_id=None):
@@ -150,8 +451,9 @@ def wrap_content(text: str, from_path: str, from_name: str, from_session="peerli
 
 
 def rewrite_from(content: str, new_from_path: str, new_from_name: str) -> str:
-    content = re.sub(r'from="uds:[^"]*"', f'from="uds:{new_from_path}"', content, count=1)
-    content = re.sub(r'from-name="[^"]*"', f'from-name="{new_from_name}"', content, count=1)
+    # lambda: yerine koyma dizesi regex kaçışı olarak yorumlanmasın (Windows pipe yolunda ters eğik çizgi var: \\.\pipe\...)
+    content = re.sub(r'from="uds:[^"]*"', lambda _: f'from="uds:{new_from_path}"', content, count=1)
+    content = re.sub(r'from-name="[^"]*"', lambda _: f'from-name="{new_from_name}"', content, count=1)
     return content
 
 
@@ -167,9 +469,8 @@ def deliver_via_proxy(px: dict, target_pid: int, frame: dict, timeout=8):
     Teslimatı relay süreci yapsa dinleyen proxy ile bağlanan relay farklı pid olur ve makbuzlar reddedilirdi.
     Proxy `{"ok": false}` dönerse ProxyRefused fırlatır (tekrar denenmez); bağlantı/zaman aşımı hatası OSError."""
     token = read_token(px["pid"], px["sock"])
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(timeout)
+    s = ipc_connect(px["sock"], timeout); s.settimeout(timeout)
     try:
-        s.connect(px["sock"])
         s.sendall((json.dumps({"type": "auth", "token": token}) + "\n" +
                    json.dumps({"type": PROXY_DELIVER, "target_pid": target_pid, "frame": frame}) + "\n").encode())
         buf = b""
@@ -224,7 +525,7 @@ class FakePeer:
 
     def __init__(self, name: str, extra: dict):
         self.pid = os.getpid()
-        self.sock_path = f"{SOCK_DIR}/{self.pid}.sock"
+        self.sock_path = ipc_endpoint(self.pid)
         self.reg_path = f"{SESS_DIR}/{self.pid}.json"
         self.key_path = key_path_for(self.pid, self.sock_path)
         ps = proc_start(self.pid); now = int(time.time() * 1000)
@@ -235,31 +536,31 @@ class FakePeer:
                          "pidDomain": pid_domain(), "messagingSocketPath": self.sock_path, "name": name,
                          "nameSource": "user", "nameSince": now, "status": "idle", "updatedAt": now,
                          "statusUpdatedAt": now, PROXY_MARK: extra}
-        os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
-        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try: os.unlink(self.sock_path)
-        except FileNotFoundError: pass
-        self.srv.bind(self.sock_path); os.chmod(self.sock_path, 0o600); self.srv.listen(16)
-        with open(self.key_path, "w") as f: json.dump({"peerToken": self.token, "procStart": ps, "pidDomain": pid_domain()}, f)
-        os.chmod(self.key_path, 0o600)
-        with open(self.reg_path, "w") as f: json.dump(self.registry, f)
+        self.srv = ipc_listen(self.sock_path)
+        write_json(self.key_path, {"peerToken": self.token, KEY_START_FIELD: ps, "pidDomain": pid_domain()})
+        private_file(self.key_path)
+        write_json(self.reg_path, self.registry)
 
     def set_status(self, status):
         if self.registry.get("status") != status:
             self.registry["status"] = status
             self.registry["statusUpdatedAt"] = self.registry["updatedAt"] = int(time.time() * 1000)
-            with open(self.reg_path, "w") as f: json.dump(self.registry, f)
+            write_json(self.reg_path, self.registry)
 
     def cleanup(self):
-        for p in (self.sock_path, self.key_path, self.reg_path):
+        self.srv.close()  # Unix: socket dosyasını da siler
+        for p in (self.key_path, self.reg_path):
             try: os.unlink(p)
             except FileNotFoundError: pass
 
-    def frames(self):
-        """Yield (frame, conn) for every authenticated frame received. conn bağlantı kapanana dek açıktır;
-        relay'in iç çerçevesine (PROXY_DELIVER) yanıt yazmak için kullanılır."""
-        while True:
-            conn, _ = self.srv.accept(); conn.settimeout(5)
+    def serve(self, handle):
+        """Kimliği doğrulanmış her çerçeve için handle(frame, conn) çağır. Her bağlantı kendi iş parçacığında işlenir:
+        proxy, kendi HTTP isteğini (forward_user, en çok 15 sn) beklerken relay'in PROXY_DELIVER isteğine de
+        bakabilsin; yoksa relay zaman aşımına uğrayıp doğrudan teslime düşer ve proxy sonradan aynı çerçeveyi
+        ikinci kez teslim ederdi (alıcı Claude tekrarı "dropped" sayar). conn, bağlantı kapanana dek açıktır;
+        relay'in iç çerçevesine yanıt yazmak için kullanılır."""
+        def conn_loop(conn):
+            conn.settimeout(5)
             buf, authed = b"", False
             try:
                 while True:
@@ -273,13 +574,15 @@ class FakePeer:
                         except Exception: continue
                         if obj.get("type") == "auth":
                             authed = obj.get("token") == self.token
-                            if not authed: log("proxy: bad token, dropping connection"); break
+                            if not authed: log("proxy: bad token, dropping connection"); return
                             continue
-                        if authed: yield obj, conn
-            except socket.timeout:
+                        if authed: handle(obj, conn)
+            except (socket.timeout, OSError):
                 pass
             finally:
                 conn.close()
+        while True:
+            threading.Thread(target=conn_loop, args=(self.srv.accept(),), daemon=True).start()
 
 
 def cmd_proxy(a):
@@ -287,8 +590,11 @@ def cmd_proxy(a):
     a.secret = a.secret or os.environ.get("PEERLINK_SECRET") or sys.exit("proxy: secret yok (PEERLINK_SECRET)")
     peer = FakePeer(a.name, {"host": a.remote_host, "port": a.remote_port, "remotePid": a.remote_pid,
                              "remoteName": a.remote_name, "label": a.remote_label})
-    def bye(*_): peer.cleanup(); sys.exit(0)
-    for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, bye)
+    def bye(*_):
+        peer.cleanup()
+        if threading.current_thread() is not threading.main_thread(): os._exit(0)  # mirror iş parçacığından: sys.exit süreci bitirmez
+        sys.exit(0)
+    install_term_handlers(bye)
     log(f"proxy up: '{a.name}' pid={peer.pid} -> {a.remote_host}:{a.remote_port} pid {a.remote_pid}")
 
     def mirror():
@@ -309,7 +615,7 @@ def cmd_proxy(a):
     threading.Thread(target=mirror, daemon=True).start()
 
     def origin_of(sender_sock):
-        sender = next((s for s in local_sessions() if s["sock"] == sender_sock), None)
+        sender = next((s for s in local_sessions() if same_endpoint(s["sock"], sender_sock)), None)
         return {"host": a.local_host, "port": a.local_port, "pid": sender["pid"] if sender else None,
                 "name": sender["name"] if sender else "unknown", "label": a.label}
 
@@ -343,7 +649,7 @@ def cmd_proxy(a):
         try: conn.sendall((json.dumps(reply) + "\n").encode())
         except OSError: pass
 
-    for frame, conn in peer.frames():
+    def handle(frame, conn):
         try:
             t = frame.get("type")
             if t == PROXY_DELIVER: deliver_for_relay(frame, conn)
@@ -352,6 +658,8 @@ def cmd_proxy(a):
             else: log(f"bilinmeyen çerçeve türü yok sayıldı: {t!r}")
         except Exception as e:
             log("forward failed:", e)
+
+    peer.serve(handle)
 
 
 # ---------------------------------------------------------------- relay
@@ -377,8 +685,22 @@ class Relay:
                    "--local-host", self.a.advertise, "--local-port", str(self.a.port), "--label", self.a.label,
                    "--interval", str(self.a.interval)]
             # secret komut satırına değil ortam değişkenine (ps'te görünmesin)
-            self.proxies[key] = subprocess.Popen(cmd, env={**os.environ, "PEERLINK_SECRET": self.a.secret})
+            self.proxies[key] = subprocess.Popen(cmd, env={**os.environ, "PEERLINK_SECRET": self.a.secret,
+                                                           "PYTHONIOENCODING": "utf-8"}, **child_popen_kwargs())
             log(f"spawned proxy for {label}/{remote_name} (remote pid {remote_pid})")
+
+    @staticmethod
+    def stop_proxy(p):
+        """Proxy sürecini durdur ve kayıt dosyalarını sil (Windows'ta terminate sert sonlandırmadır, proxy kendi temizliğini yapamaz)."""
+        p.terminate()
+        try: p.wait(timeout=3)
+        except subprocess.TimeoutExpired: p.kill()
+        remove_session_files(p.pid)
+
+    def stop_all_proxies(self):
+        with self.lock:
+            for p in self.proxies.values(): self.stop_proxy(p)
+            self.proxies.clear()
 
     def proxy_sock_for(self, label, remote_pid):
         for s in local_sessions(include_proxies=True):
@@ -403,7 +725,7 @@ class Relay:
                 with self.lock:
                     for key, p in list(self.proxies.items()):
                         if key[0] == label and key not in live:
-                            p.terminate(); self.proxies.pop(key, None); log(f"removed proxy {key}")
+                            self.stop_proxy(p); self.proxies.pop(key, None); log(f"removed proxy {key}")
             time.sleep(self.a.interval)
 
     def reply_origin(self, o):
@@ -417,7 +739,7 @@ class Relay:
                 px = self.proxy_sock_for(label, o["pid"])
                 if px: break
                 time.sleep(0.1)
-        from_path = px["sock"] if px else f"{SOCK_DIR}/peerlink-noreply.sock"
+        from_path = px["sock"] if px else NOREPLY_PATH
         from_name = self.proxy_name(o.get("label", o.get("host") or "remote"), o["name"])
         return from_path, from_name, px
 
@@ -468,6 +790,7 @@ class Relay:
                 b = json.dumps(obj).encode(); self.send_response(code)
                 self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b)))
                 self.end_headers(); self.wfile.write(b)
+            def _from_loopback(self): return self.client_address[0] in ("127.0.0.1", "::1")
             def do_GET(self):
                 path = urllib.parse.urlparse(self.path).path
                 if path == "/health":
@@ -481,6 +804,11 @@ class Relay:
                 if not self._auth(): return
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
+                if self.path == "/shutdown":
+                    # Sinyalsiz, her platformda zarif durdurma (Windows'ta SIGTERM yok). Yalnızca yerel makineden.
+                    if not self._from_loopback(): return self._json(403, {"error": "yalnızca yerel"})
+                    self._json(200, {"ok": True})
+                    return threading.Thread(target=srv.shutdown, daemon=True).start()
                 if self.path in ("/deliver", "/control"):
                     try: return self._json(200, (relay.deliver if self.path == "/deliver" else relay.control)(body))
                     except Exception as e: return self._json(500, {"ok": False, "error": str(e)})
@@ -490,11 +818,15 @@ class Relay:
         log(f"relay '{self.a.label}' v{__version__} listening on {self.a.bind}:{self.a.port}, "
             f"advertise={self.a.advertise}, peers={self.a.peer}")
         threading.Thread(target=self.reconcile, daemon=True).start()
-        def bye(*_):
-            for p in self.proxies.values(): p.terminate()
-            sys.exit(0)
-        for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, bye)
-        srv.serve_forever()
+        def bye(*_): sys.exit(0)
+        install_term_handlers(bye)
+        try:
+            srv.serve_forever()
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        finally:
+            self.stop_all_proxies()
+            srv.server_close()
 
 
 # ---------------------------------------------------------------- one-shot CLI
@@ -569,7 +901,7 @@ def cmd_send(a, cfg):
     """Proxy'siz tek seferlik gönderim (cevap yolu yoktur)."""
     h, prt, secret, t = resolve_target(a, cfg)
     label = resolve(a, cfg, "label", HOSTNAME)
-    content = wrap_content(a.text, f"{SOCK_DIR}/peerlink-noreply.sock", f"{label}/cli")
+    content = wrap_content(a.text, NOREPLY_PATH, f"{label}/cli")
     body = {"to_pid": t["pid"], "content": content,
             "origin": {"host": "", "port": 0, "pid": None, "name": "cli", "label": label}}
     r = http_json(h, prt, secret, "POST", "/deliver", body)
@@ -587,13 +919,17 @@ def cmd_doctor(a, cfg):
     v = sys.version_info
     (ok if v >= (3, 9) else fail)(f"python {v.major}.{v.minor}" + ("" if v >= (3, 9) else " (3.9+ gerekli)"))
     try:
-        cv = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=5).stdout.strip().split()[0]
+        claude = shutil.which("claude") or "claude"  # Windows'ta claude.cmd/.exe'yi which çözer
+        cv = subprocess.run([claude, "--version"], capture_output=True, text=True, timeout=5).stdout.strip().split()[0]
         (ok if cv == CLAUDE_VERSION_TESTED else warn)(f"claude {cv}" + ("" if cv == CLAUDE_VERSION_TESTED else f" (test edilen {CLAUDE_VERSION_TESTED}; proxy'ler ListAgents'ta görünmezse protokol değişmiş olabilir)"))
     except Exception:
-        warn("claude CLI bulunamadı (PATH'te değil?)")
-    bindir = os.path.expanduser("~/.local/bin")
-    if not any(os.path.exists(os.path.join(d, "peerlink")) for d in os.environ.get("PATH", "").split(":")):
-        warn("'peerlink' PATH'te yok", f"export PATH=\"{bindir}:$PATH\"  (veya python3 -m peerlink / python3 ~/.peerlink/peerlink/relay.py kullan)")
+        if IS_WIN: ok("claude CLI PATH'te değil (Claude Desktop kullanıyor olabilirsin; oturum kayıtları ~/.claude/sessions'ta)")
+        else: warn("claude CLI bulunamadı (PATH'te değil?)")
+    if not shutil.which("peerlink"):
+        bindir = os.path.expanduser("~/.local/bin")
+        warn("'peerlink' PATH'te yok",
+             f"python -m peerlink ... ya da install.ps1'i yeniden çalıştır ({bindir} PATH'e eklenir)" if IS_WIN else
+             f"export PATH=\"{bindir}:$PATH\"  (veya python3 -m peerlink / python3 ~/.peerlink/peerlink/relay.py kullan)")
     else:
         ok("peerlink PATH'te")
 
@@ -602,7 +938,9 @@ def cmd_doctor(a, cfg):
     peers = peer_list(a, cfg)
     label = resolve(a, cfg, "label", HOSTNAME)
     if not os.path.exists(CONFIG_PATH):
-        fail(f"config yok: {CONFIG_PATH}", "install.sh --secret <S> --peer <IP> --label <ad>   (kullanıcı kendisi çalıştırsın; anahtar sohbete yazılmasın)")
+        fail(f"config yok: {CONFIG_PATH}",
+             (".\\install.ps1 -Secret <S> -Peer <IP> -Label <ad>" if IS_WIN else "install.sh --secret <S> --peer <IP> --label <ad>")
+             + "   (kullanıcı kendisi çalıştırsın; anahtar sohbete yazılmasın)")
     else:
         ok(f"config: {CONFIG_PATH}")
         if not secret: fail("config'te secret yok")
@@ -610,7 +948,9 @@ def cmd_doctor(a, cfg):
         if not peers: fail("config'te peers boş", "en az bir eş IP'si gerekli: --peer 192.168.1.20")
         if label == HOSTNAME and not cfg.get("label"): warn(f"label verilmedi, hostname kullanılacak: {HOSTNAME}")
 
-    if os.path.isdir(SOCK_DIR):
+    if IS_WIN:
+        (ok if os.path.isdir(SESS_DIR) else warn)(f"oturum kayıtları: {SESS_DIR}" + ("" if os.path.isdir(SESS_DIR) else " yok: bu makinede hiç Claude Code oturumu çalışmıyor"))
+    elif os.path.isdir(SOCK_DIR):
         st = os.stat(SOCK_DIR)
         (ok if st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0 else fail)(f"{SOCK_DIR} (uid={st.st_uid}, mode={oct(st.st_mode & 0o777)})")
     else:
@@ -620,7 +960,7 @@ def cmd_doctor(a, cfg):
     (ok if real else warn)(f"yerel oturum: {len(real)}" + ("" if real else " (uzak taraf sana yazamaz, sen yazabilirsin)"))
     stale = 0
     for p in glob.glob(f"{SESS_DIR}/*.json"):
-        try: r = json.load(open(p))
+        try: r = read_json(p)
         except Exception: continue
         if r.get(PROXY_MARK) and not pid_alive(int(r.get("pid", 0))): stale += 1
     (warn if stale else ok)(f"ölü proxy kaydı: {stale}", "peerlink clean" if stale else None)
@@ -633,11 +973,19 @@ def cmd_doctor(a, cfg):
     except Exception as e:
         fail(f"relay DOWN (127.0.0.1:{port}: {e.__class__.__name__})", "peerlink up -d")
     ok(f"proxy oturum: {len(prox)}") if prox else (warn("hiç proxy yok: eşler erişilemiyor ya da orada oturum yok") if relay_up else None)
-    if sys.platform == "darwin":
+    if SERVICE:
         if autostart_enabled():
-            (ok if launchd_loaded() else warn)("autostart açık (launchd)" + ("" if launchd_loaded() else ", ama servis yüklü değil"), None if launchd_loaded() else "peerlink up -d")
+            if SERVICE.supervised and not supervised_active():
+                warn(f"autostart açık ({SERVICE.kind}), ama servis yüklü değil", "peerlink up -d")
+            else:
+                ok(f"autostart açık ({SERVICE.kind})")
         else:
             warn("autostart kapalı: makine yeniden başlayınca relay başlamaz", "peerlink autostart on")
+    if IS_WIN:
+        rule = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=peerlink"], capture_output=True).returncode == 0
+        if rule: ok("güvenlik duvarı: 'peerlink' gelen kuralı var")
+        else: warn(f"güvenlik duvarı: 'peerlink' kuralı yok; diğer makineler TCP {port}'e ulaşamayabilir",
+                   f"yönetici PowerShell: New-NetFirewallRule -DisplayName peerlink -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow -Profile Private")
 
     for pth in peers:
         h, prt = split_host(pth, port)
@@ -653,9 +1001,9 @@ def cmd_doctor(a, cfg):
         except ConnectionRefusedError:
             fail(f"eş {h}:{prt} bağlantı reddedildi: makine açık ama relay çalışmıyor", "karşı makinede: peerlink up")
         except OSError as e:
-            if e.errno in (65, 51, 113, 101):  # EHOSTUNREACH / ENETUNREACH (macOS, Linux)
+            if e.errno in (65, 51, 113, 101, 10065, 10051):  # EHOSTUNREACH / ENETUNREACH (macOS, Linux, Windows WSA)
                 fail(f"eş {h}:{prt} ağda yok (no route to host): IP yanlış ya da makine bu ağda değil",
-                     "karşı makinede IP'yi doğrula: ipconfig getifaddr en0  (macOS) / hostname -I (Linux); sonra config'teki peers'ı düzelt")
+                     "karşı makinede IP'yi doğrula: ipconfig getifaddr en0 (macOS) / hostname -I (Linux) / ipconfig (Windows); sonra config'teki peers'ı düzelt")
             else:
                 fail(f"eş {h}:{prt} {e.__class__.__name__}: {e}")
         except Exception as e:
@@ -672,13 +1020,13 @@ def cmd_doctor(a, cfg):
 def save_config(cfg, path=None):
     path = path or CONFIG_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f: json.dump(cfg, f, indent=2, ensure_ascii=False); f.write("\n")
-    os.chmod(path, 0o600)
+    with open(path, "w", encoding="utf-8") as f: json.dump(cfg, f, indent=2, ensure_ascii=False); f.write("\n")
+    private_file(path)
 
 
 def restart_if_running(a, cfg, why):
     port = int(resolve(a, cfg, "port", DEFAULT_PORT))
-    if relay_health(port) or launchd_loaded():
+    if relay_health(port) or supervised_active():
         print(f"relay yeniden başlatılıyor ({why})...")
         cmd_restart(a, cfg)
     else:
@@ -747,12 +1095,9 @@ def cmd_config(a, cfg):
 def cmd_clean(a, cfg):
     n = 0
     for p in glob.glob(f"{SESS_DIR}/*.json"):
-        try: r = json.load(open(p))
+        try: r = read_json(p)
         except Exception: continue
-        if r.get(PROXY_MARK) and not pid_alive(int(r.get("pid", 0))):
-            for f in (p, key_path_for(r["pid"], r["messagingSocketPath"]), r["messagingSocketPath"]):
-                try: os.unlink(f); n += 1
-                except FileNotFoundError: pass
+        if r.get(PROXY_MARK) and not pid_alive(int(r.get("pid", 0))): n += remove_session_files(int(r["pid"]))
     print(f"removed {n} stale proxy file(s)")
 
 
@@ -766,24 +1111,57 @@ def read_pid():
     except Exception: return None
 
 
-# ---------------------------------------------------------------- launchd (macOS autostart)
-def launchd_domain():
-    return f"gui/{os.getuid()}"
+# ---------------------------------------------------------------- servis: oturum açılışında otomatik başlatma
+# Arayüz (platform katmanındaki SERVICE): kind, supervised (süreci denetleyip çökünce yeniden başlatır mı),
+# installed(), active() (denetleyiciye yüklü mü), install(), start(port), stop(), remove(), describe().
+def tail_log(n=5):
+    try:
+        with open(LOG_PATH, encoding="utf-8", errors="replace") as f: return "".join(f.readlines()[-n:])
+    except OSError:
+        return ""
 
 
-def launchd_loaded():
-    if sys.platform != "darwin": return False
-    return subprocess.run(["launchctl", "print", f"{launchd_domain()}/{LAUNCHD_LABEL}"],
-                          capture_output=True).returncode == 0
+def wait_health(port, want=True, tries=40):
+    for _ in range(tries):
+        if bool(relay_health(port, 0.5)) == want: return True
+        time.sleep(0.25)
+    return False
 
 
-def autostart_enabled():
-    return sys.platform == "darwin" and os.path.exists(PLIST_PATH)
+TCC_DIRS = ("Documents", "Desktop", "Downloads")
+RUNTIME_DIR = os.path.expanduser("~/.peerlink")
 
 
-def launchd_write_plist():
-    relay = runtime_relay_path()
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+def runtime_relay_path():
+    """Servis için relay.py yolu. Repo macOS gizlilik korumalı bir klasördeyse (Documents/Desktop/Downloads)
+    launchd oradan okuyamaz; ~/.peerlink altında bir çalışma kopyası oluşturup onu kullan."""
+    rel = os.path.relpath(REPO_DIR, os.path.expanduser("~"))
+    if not IS_MAC or rel.split(os.sep)[0] not in TCC_DIRS:
+        return os.path.abspath(__file__)
+    if not os.path.isdir(os.path.join(RUNTIME_DIR, ".git")):
+        log(f"repo gizlilik korumalı klasörde ({rel}); launchd için {RUNTIME_DIR} klonlanıyor")
+        r = subprocess.run(["git", "clone", "-q", REPO_DIR, RUNTIME_DIR], capture_output=True, text=True)
+        if r.returncode != 0: sys.exit(f"klon başarısız: {r.stderr.strip()}")
+    else:
+        subprocess.run(["git", "-C", RUNTIME_DIR, "pull", "-q", "--ff-only"], capture_output=True)
+    return os.path.join(RUNTIME_DIR, "peerlink", "relay.py")
+
+
+class Launchd:
+    """macOS: ~/Library/LaunchAgents plist'i; KeepAlive ile çökerse yeniden başlar."""
+    kind, supervised = "launchd", True
+
+    @staticmethod
+    def _domain(): return f"gui/{os.getuid()}"
+
+    def describe(self): return PLIST_PATH
+    def installed(self): return os.path.exists(PLIST_PATH)
+
+    def active(self):
+        return subprocess.run(["launchctl", "print", f"{self._domain()}/{LAUNCHD_LABEL}"], capture_output=True).returncode == 0
+
+    def install(self):
+        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -791,7 +1169,7 @@ def launchd_write_plist():
   <key>ProgramArguments</key>
   <array>
     <string>{sys.executable}</string>
-    <string>{relay}</string>
+    <string>{runtime_relay_path()}</string>
     <string>up</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -805,95 +1183,192 @@ def launchd_write_plist():
 </dict>
 </plist>
 """
-    os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
-    with open(PLIST_PATH, "w") as f: f.write(plist)
+        os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
+        with open(PLIST_PATH, "w", encoding="utf-8") as f: f.write(plist)
+
+    def start(self, port):
+        """plist'i yükle (yüklüyse kickstart); relay sağlıklı olmazsa servisi geri çıkar (KeepAlive döngüsü olmasın)."""
+        if not self.active():
+            r = subprocess.run(["launchctl", "bootstrap", self._domain(), PLIST_PATH], capture_output=True, text=True)
+            if r.returncode != 0: sys.exit(f"launchctl bootstrap başarısız: {r.stderr.strip()}")
+        else:
+            subprocess.run(["launchctl", "kickstart", "-k", f"{self._domain()}/{LAUNCHD_LABEL}"], capture_output=True)
+        if not wait_health(port):
+            self.stop()
+            sys.exit(f"relay launchd altında başlamadı; servis geri çıkarıldı. log ({LOG_PATH}):\n{tail_log()}")
+
+    def stop(self):
+        if self.active():
+            subprocess.run(["launchctl", "bootout", f"{self._domain()}/{LAUNCHD_LABEL}"], capture_output=True)
+
+    def remove(self):
+        self.stop()
+        try: os.unlink(PLIST_PATH); return True
+        except FileNotFoundError: return False
 
 
-def launchd_start(port):
-    """plist'i yükle (yüklüyse kickstart); relay sağlıklı olmazsa servisi geri çıkar (KeepAlive döngüsü olmasın)."""
-    if not launchd_loaded():
-        r = subprocess.run(["launchctl", "bootstrap", launchd_domain(), PLIST_PATH], capture_output=True, text=True)
-        if r.returncode != 0: sys.exit(f"launchctl bootstrap başarısız: {r.stderr.strip()}")
-    else:
-        subprocess.run(["launchctl", "kickstart", "-k", f"{launchd_domain()}/{LAUNCHD_LABEL}"], capture_output=True)
-    if not wait_health(port):
-        launchd_stop()
-        tail = subprocess.run(["tail", "-5", LOG_PATH], capture_output=True, text=True).stdout
-        sys.exit(f"relay launchd altında başlamadı; servis geri çıkarıldı. log ({LOG_PATH}):\n{tail}")
+UNIT_NAME = "peerlink.service"
+UNIT_PATH = os.path.expanduser(f"~/.config/systemd/user/{UNIT_NAME}")
 
 
-def launchd_stop():
-    if launchd_loaded():
-        subprocess.run(["launchctl", "bootout", f"{launchd_domain()}/{LAUNCHD_LABEL}"], capture_output=True)
+class Systemd:
+    """Linux: systemd kullanıcı servisi (Restart=always). Oturum açılmadan da başlaması için: loginctl enable-linger."""
+    kind, supervised = "systemd --user", True
+
+    @staticmethod
+    def _ctl(*args): return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+    def describe(self): return UNIT_PATH
+    def installed(self): return os.path.exists(UNIT_PATH)
+    def active(self): return self._ctl("is-active", "--quiet", UNIT_NAME).returncode == 0
+
+    def install(self):
+        unit = f"""[Unit]
+Description=peerlink relay (Claude Code oturumlari arasi LAN mesajlasma)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart={sys.executable} {runtime_relay_path()} up
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:{LOG_PATH}
+StandardError=append:{LOG_PATH}
+
+[Install]
+WantedBy=default.target
+"""
+        os.makedirs(os.path.dirname(UNIT_PATH), exist_ok=True)
+        with open(UNIT_PATH, "w", encoding="utf-8") as f: f.write(unit)
+        self._ctl("daemon-reload")
+        r = self._ctl("enable", UNIT_NAME)
+        if r.returncode != 0: sys.exit(f"systemctl enable başarısız: {r.stderr.strip()}")
+
+    def start(self, port):
+        r = self._ctl("restart", UNIT_NAME)
+        if r.returncode != 0: sys.exit(f"systemctl restart başarısız: {r.stderr.strip()}")
+        if not wait_health(port):
+            self.stop()
+            sys.exit(f"relay systemd altında başlamadı; servis durduruldu. log ({LOG_PATH}):\n{tail_log()}")
+
+    def stop(self): self._ctl("stop", UNIT_NAME)
+
+    def remove(self):
+        self._ctl("disable", "--now", UNIT_NAME)
+        try: os.unlink(UNIT_PATH); removed = True
+        except FileNotFoundError: removed = False
+        self._ctl("daemon-reload")
+        return removed
 
 
-def stop_foreground_relay(port):
-    """up / up -d ile başlatılmış relay'i durdur (pidfile, yoksa pgrep). launchd'yi ellemez."""
-    pid = read_pid()
-    if pid and pid_alive(pid):
-        os.kill(pid, signal.SIGTERM)
-    else:
-        me = os.path.abspath(__file__)
-        out = subprocess.run(["pgrep", "-f", f"relay.py up"], capture_output=True, text=True).stdout.split()
-        for x in out:
-            if int(x) != os.getpid(): os.kill(int(x), signal.SIGTERM)
-        pid = out[0] if out else None
-    stopped = wait_health(port, want=False)
+class WindowsStartup:
+    """Windows: Başlangıç klasörüne gizli çalışan bir .vbs. Yönetici izni gerektirmez (schtasks /SC ONLOGON ister).
+    Süreci denetlemez: çökerse yeniden başlamaz, bir sonraki oturum açılışında başlar."""
+    kind, supervised = "Başlangıç klasörü", False
+
+    @staticmethod
+    def _path():
+        appdata = os.environ.get("APPDATA") or os.path.expanduser(r"~\AppData\Roaming")
+        return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "peerlink.vbs")
+
+    @staticmethod
+    def _pythonw():
+        d, name = os.path.split(sys.executable)
+        w = os.path.join(d, "pythonw.exe")  # konsol penceresi açmaz; çıktı main()'de log dosyasına yönlenir
+        return w if name.lower() in ("python.exe", "pythonw.exe") and os.path.exists(w) else sys.executable
+
+    def describe(self): return self._path()
+    def installed(self): return os.path.exists(self._path())
+    def active(self): return False
+
+    def install(self):
+        q = lambda s: '""' + s + '""'  # VBScript dizesi içinde çift tırnak
+        vbs = ('CreateObject("WScript.Shell").Run "' + q(self._pythonw()) + " " + q(runtime_relay_path()) + ' up", 0, False\r\n')
+        os.makedirs(os.path.dirname(self._path()), exist_ok=True)
+        with open(self._path(), "w", encoding="mbcs", newline="") as f: f.write(vbs)  # WScript ANSI kod sayfasıyla okur
+
+    def start(self, port):
+        logf = open(LOG_PATH, "ab")
+        subprocess.Popen([self._pythonw(), runtime_relay_path(), "up"], stdout=logf, stderr=subprocess.STDOUT,
+                         env={**os.environ, "PYTHONIOENCODING": "utf-8"}, **detached_popen_kwargs())
+        if not wait_health(port): sys.exit(f"relay başlamadı; log ({LOG_PATH}):\n{tail_log()}")
+
+    def stop(self): pass  # denetleyen yok; relay'i stop_foreground_relay durdurur
+
+    def remove(self):
+        try: os.unlink(self._path()); return True
+        except FileNotFoundError: return False
+
+
+def _pick_service():
+    if IS_MAC: return Launchd()
+    if IS_WIN: return WindowsStartup()
+    if sys.platform.startswith("linux") and shutil.which("systemctl"): return Systemd()
+    return None
+
+
+SERVICE = _pick_service()
+
+
+def autostart_enabled(): return bool(SERVICE and SERVICE.installed())
+def supervised_active(): return bool(SERVICE and SERVICE.supervised and SERVICE.active())
+def supervised_enabled(): return bool(SERVICE and SERVICE.supervised and SERVICE.installed())
+
+
+def stop_foreground_relay(port, secret=None):
+    """up / up -d ile başlatılmış relay'i durdur. Önce zarif yol (yerel POST /shutdown; sinyalsiz, Windows'ta da çalışır),
+    olmazsa pidfile, o da yoksa süreç taraması. Servis denetleyicisini ellemez. (pid | True | None, durdu mu) döner."""
+    pid = read_pid(); was_up = bool(relay_health(port)); stopped = not was_up
+    if was_up and secret:
+        try: http_json("127.0.0.1", port, secret, "POST", "/shutdown", {}, timeout=3)
+        except Exception: pass
+        stopped = wait_health(port, want=False, tries=20)
+    if not stopped:
+        pids = [pid] if pid and pid_alive(pid) else find_relay_pids()
+        for p in pids: kill_pid(p)
+        pid = pid or (pids[0] if pids else None)
+        stopped = wait_health(port, want=False)
     try: os.unlink(PID_PATH)
     except FileNotFoundError: pass
-    return pid, stopped
+    return (pid or (True if was_up else None)), stopped
 
 
-TCC_DIRS = ("Documents", "Desktop", "Downloads")
-RUNTIME_DIR = os.path.expanduser("~/.peerlink")
-
-
-def runtime_relay_path():
-    """launchd için relay.py yolu. Repo macOS gizlilik korumalı bir klasördeyse (Documents/Desktop/Downloads)
-    launchd oradan okuyamaz; ~/.peerlink altında bir çalışma kopyası oluşturup onu kullan."""
-    rel = os.path.relpath(REPO_DIR, os.path.expanduser("~"))
-    if sys.platform != "darwin" or rel.split(os.sep)[0] not in TCC_DIRS:
-        return os.path.abspath(__file__)
-    if not os.path.isdir(os.path.join(RUNTIME_DIR, ".git")):
-        log(f"repo gizlilik korumalı klasörde ({rel}); launchd için {RUNTIME_DIR} klonlanıyor")
-        r = subprocess.run(["git", "clone", "-q", REPO_DIR, RUNTIME_DIR], capture_output=True, text=True)
-        if r.returncode != 0: sys.exit(f"klon başarısız: {r.stderr.strip()}")
-    else:
-        subprocess.run(["git", "-C", RUNTIME_DIR, "pull", "-q", "--ff-only"], capture_output=True)
-    return os.path.join(RUNTIME_DIR, "peerlink", "relay.py")
-
-
-def wait_health(port, want=True, tries=40):
-    for _ in range(tries):
-        if bool(relay_health(port, 0.5)) == want: return True
-        time.sleep(0.25)
-    return False
+def _secret_for_stop(a, cfg): return resolve(a, cfg, "secret", env="PEERLINK_SECRET")
 
 
 def cmd_autostart(a, cfg):
     port = int(resolve(a, cfg, "port", DEFAULT_PORT))
+    if not SERVICE:
+        if a.action == "status": print(f"autostart: bu platformda desteklenmiyor ({sys.platform})"); return
+        sys.exit(f"autostart bu platformda desteklenmiyor ({sys.platform}: launchd, systemd --user ve Windows Başlangıç klasörü var)")
     if a.action == "status":
-        if sys.platform != "darwin": print("autostart: yalnızca macOS (launchd) destekleniyor"); return
-        print(f"autostart: {'açık' if autostart_enabled() else 'kapalı'}  ({PLIST_PATH})")
-        print(f"launchd:   {'yüklü' if launchd_loaded() else 'yüklü değil'}   relay: {'UP' if relay_health(port) else 'DOWN'}")
+        print(f"autostart: {'açık' if autostart_enabled() else 'kapalı'}  ({SERVICE.kind}: {SERVICE.describe()})")
+        if SERVICE.supervised: print(f"servis:    {'yüklü' if SERVICE.active() else 'yüklü değil'}   relay: {'UP' if relay_health(port) else 'DOWN'}")
+        else: print(f"relay:     {'UP' if relay_health(port) else 'DOWN'}")
         return
-    if sys.platform != "darwin": sys.exit("autostart yalnızca macOS'ta (launchd) destekleniyor; Linux için systemd --user henüz yok")
     if a.action == "on":
         need_secret(a, cfg)
-        # up -d ile başlatılmış relay varsa launchd devralsın
-        if relay_health(port) and not launchd_loaded():
-            _, stopped = stop_foreground_relay(port)
-            if not stopped: sys.exit(f"port {port} üzerindeki mevcut relay durdurulamadı; elle: pkill -f 'relay.py up'")
-        launchd_write_plist(); launchd_start(port)
-        where = runtime_relay_path()
-        note = f" (çalışma kopyası: {RUNTIME_DIR})" if where.startswith(RUNTIME_DIR) and not REPO_DIR.startswith(RUNTIME_DIR) else ""
-        print(f"autostart açık: {LAUNCHD_LABEL} oturum açılışında başlar, çökerse yeniden başlatılır. relay UP (port {port}){note}")
+        if SERVICE.supervised:
+            # up -d ile başlatılmış relay varsa servis devralsın
+            if relay_health(port) and not SERVICE.active():
+                _, stopped = stop_foreground_relay(port, _secret_for_stop(a, cfg))
+                if not stopped: sys.exit(f"port {port} üzerindeki mevcut relay durdurulamadı; 'peerlink down' dene")
+            SERVICE.install(); SERVICE.start(port)
+            where = runtime_relay_path()
+            note = f" (çalışma kopyası: {RUNTIME_DIR})" if where.startswith(RUNTIME_DIR) and not REPO_DIR.startswith(RUNTIME_DIR) else ""
+            print(f"autostart açık ({SERVICE.kind}): oturum açılışında başlar, çökerse yeniden başlatılır. relay UP (port {port}){note}")
+        else:
+            SERVICE.install()
+            if not relay_health(port): SERVICE.start(port)
+            print(f"autostart açık ({SERVICE.kind}): oturum açılışında başlar (çökerse kendiliğinden yeniden başlamaz). relay UP (port {port})")
     elif a.action == "off":
-        launchd_stop()
-        try: os.unlink(PLIST_PATH); removed = True
-        except FileNotFoundError: removed = False
-        wait_health(port, want=False)
-        print("autostart kapalı; relay durdu" + ("" if removed else " (plist zaten yoktu)") + ". Elle başlatmak için: peerlink up -d")
+        removed = SERVICE.remove()
+        if SERVICE.supervised:
+            wait_health(port, want=False)
+            print("autostart kapalı; relay durdu" + ("" if removed else " (kayıt zaten yoktu)") + ". Elle başlatmak için: peerlink up -d")
+        else:
+            print("autostart kapalı" + ("" if removed else " (kayıt zaten yoktu)") + "; çalışan relay'e dokunulmadı (durdurmak için: peerlink down)")
 
 
 def cmd_update(a, cfg):
@@ -905,14 +1380,17 @@ def cmd_update(a, cfg):
     if r.returncode != 0: sys.exit(f"git pull başarısız: {r.stderr.strip()}")
     after = subprocess.run(["git", "-C", REPO_DIR, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     print(f"repo: {before} -> {after}" + ("  (zaten güncel)" if before == after else ""), flush=True)
-    installer = os.path.join(REPO_DIR, "install.sh")
-    if os.path.exists(installer):
-        # kurulum idempotent: CLI/skill/PATH onarılır; relay çalışıyorsa yeniden başlatılır
-        args = ["bash", installer] + ([] if (relay_health(port) or autostart_enabled()) else ["--no-start"])
-        if autostart_enabled(): args.append("--autostart")
-        subprocess.run(args)
+    # kurulum idempotent: CLI/skill/PATH onarılır; relay çalışıyorsa yeniden başlatılır
+    skip_start = not (relay_health(port) or autostart_enabled())
+    if IS_WIN:
+        installer = os.path.join(REPO_DIR, "install.ps1")
+        args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installer]
+        args += (["-NoStart"] if skip_start else []) + (["-Autostart"] if autostart_enabled() else [])
     else:
-        print("install.sh yok; yalnızca repo güncellendi")
+        installer = os.path.join(REPO_DIR, "install.sh")
+        args = ["bash", installer] + (["--no-start"] if skip_start else []) + (["--autostart"] if autostart_enabled() else [])
+    if os.path.exists(installer): subprocess.run(args)
+    else: print(f"{os.path.basename(installer)} yok; yalnızca repo güncellendi")
 
 
 def cmd_up(a, cfg):
@@ -930,12 +1408,12 @@ def cmd_up(a, cfg):
             a.advertise = "127.0.0.1"
     h = relay_health(a.port)
     if h:
-        via = "launchd" if launchd_loaded() else f"pid {read_pid() or '?'}"
+        via = SERVICE.kind if supervised_active() else f"pid {read_pid() or '?'}"
         print(f"relay zaten çalışıyor: label={h['label']} v{h['version']} port={a.port} ({via}); yeniden başlatmak için: peerlink restart")
         sys.exit(0)
-    if autostart_enabled() and getattr(a, "daemon", False):
-        launchd_start(a.port)
-        print(f"relay launchd altında başladı: label={a.label} port={a.port} log={LOG_PATH}"); return
+    if supervised_enabled() and getattr(a, "daemon", False):
+        SERVICE.start(a.port)
+        print(f"relay {SERVICE.kind} altında başladı: label={a.label} port={a.port} log={LOG_PATH}"); return
     if getattr(a, "daemon", False):
         # Çocuk süreç için argümanları çözümlenmiş değerlerden kur (sys.argv'yi kopyalama: restart kendine dönerdi).
         # secret komut satırına yazılmaz (ps'te görünmesin); ortam değişkeniyle geçer.
@@ -945,7 +1423,7 @@ def cmd_up(a, cfg):
         os.makedirs(os.path.dirname(PID_PATH), exist_ok=True)
         logf = open(LOG_PATH, "ab")
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, stdout=logf, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "PEERLINK_SECRET": a.secret})
+                             env={**os.environ, "PEERLINK_SECRET": a.secret, "PYTHONIOENCODING": "utf-8"}, **detached_popen_kwargs())
         for _ in range(30):
             time.sleep(0.2)
             if relay_health(a.port): break
@@ -965,33 +1443,46 @@ def cmd_up(a, cfg):
 
 def cmd_down(a, cfg):
     port = int(resolve(a, cfg, "port", DEFAULT_PORT))
-    if launchd_loaded():
-        launchd_stop(); wait_health(port, want=False)
+    if supervised_active():
+        SERVICE.stop(); wait_health(port, want=False)
         try: os.unlink(PID_PATH)
         except FileNotFoundError: pass
         cmd_clean(a, cfg)
-        print("relay durdu (launchd'den çıkarıldı; autostart hâlâ açık, bir sonraki oturum açılışında ya da 'peerlink up -d' ile başlar)")
+        print(f"relay durdu ({SERVICE.kind} servisinden çıkarıldı; autostart hâlâ açık, bir sonraki oturum açılışında ya da 'peerlink up -d' ile başlar)")
         return
-    pid, stopped = stop_foreground_relay(port)
+    pid, stopped = stop_foreground_relay(port, _secret_for_stop(a, cfg))
     if not stopped:
-        print("relay hâlâ cevap veriyor; elle: pkill -f 'relay.py up'"); sys.exit(1)
+        print("relay hâlâ cevap veriyor; süreci elle sonlandır (Windows: Görev Yöneticisi'nde python / pythonw; diğerleri: pkill -f 'relay.py up')"); sys.exit(1)
     cmd_clean(a, cfg)
     print("relay durdu" if pid else "relay zaten çalışmıyordu")
 
 
 def cmd_restart(a, cfg):
     port = int(resolve(a, cfg, "port", DEFAULT_PORT))
-    if autostart_enabled():
-        if relay_health(port) and not launchd_loaded(): stop_foreground_relay(port)  # eski up -d süreci
-        launchd_start(port)
+    if supervised_enabled():
+        if relay_health(port) and not SERVICE.active(): stop_foreground_relay(port, _secret_for_stop(a, cfg))  # eski up -d süreci
+        SERVICE.start(port)
         cmd_clean(a, cfg)
-        print(f"relay launchd altında yeniden başladı (port {port})"); return
+        print(f"relay {SERVICE.kind} altında yeniden başladı (port {port})"); return
     cmd_down(a, cfg)
     a.daemon = True
     cmd_up(a, cfg)
 
 
+def setup_stdio():
+    """Windows: pythonw/Başlangıç klasörü altında konsol yoktur (sys.stdout None) -> log dosyasına yönlendir.
+    Konsol kod sayfası (cp1254/cp437) Türkçe ya da '->' gibi karakterlerde patlamasın -> UTF-8."""
+    if sys.stdout is None or sys.stderr is None:
+        logf = open(LOG_PATH, "a", buffering=1, encoding="utf-8")
+        if sys.stdout is None: sys.stdout = logf
+        if sys.stderr is None: sys.stderr = logf
+    for st in (sys.stdout, sys.stderr):
+        try: st.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError): pass
+
+
 def main(argv=None):
+    setup_stdio()
     ap = argparse.ArgumentParser(prog="peerlink", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=None, help=f"yapılandırma dosyası (varsayılan {CONFIG_PATH})")
     ap.add_argument("--version", action="version", version=f"peerlink {__version__}")
@@ -1022,7 +1513,7 @@ def main(argv=None):
     se.add_argument("--generate", action="store_true")
     sub.add_parser("config", help="config'i göster (anahtar maskeli)")
     sub.add_parser("clean", help="ölü proxy kayıtlarını sil")
-    au = common(sub.add_parser("autostart", help="oturum açılışında otomatik başlat (macOS launchd): on | off | status"))
+    au = common(sub.add_parser("autostart", help="oturum açılışında otomatik başlat (macOS launchd, Linux systemd --user, Windows Başlangıç klasörü): on | off | status"))
     au.add_argument("action", choices=["on", "off", "status"])
     common(sub.add_parser("update", help="repoyu güncelle (git pull) ve kurulumu yenile; relay çalışıyorsa yeniden başlat"))
     common(sub.add_parser("doctor", help="ortamı denetle: python, config, relay, eşler, güvenlik duvarı, ölü proxy'ler"))
