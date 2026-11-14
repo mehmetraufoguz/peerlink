@@ -1,233 +1,183 @@
 # peerlink
 
-Claude Code oturumlarını **aynı LAN'daki başka bilgisayarlarla** mesajlaştırır. Uzak makinedeki
-oturumlar bu makinede `ListAgents` çıktısında `<etiket>/<oturum adı>` olarak görünür ve normal
-`SendMessage` ile yazılır; cevaplar da geri döner. Anthropic sunucularından geçmez, internet gerekmez.
+Claude Code oturumlarını **aynı ağdaki başka bilgisayarlarla** konuşturur. Uzak makinedeki oturumlar bu makinede
+`ListAgents` çıktısında `<makine adı>/<oturum adı>` olarak görünür; normal `SendMessage` ile yazarsın, cevap geri gelir.
+Mesajlar yalnızca yerel ağda dolaşır, Anthropic sunucularından ve internetten geçmez.
 
-> Claude Code'un yerleşik oturumlar arası mesajlaşması yalnızca aynı makinede çalışır (macOS/Linux'ta Unix domain
-> socket, Windows'ta named pipe).
-> Resmi "başka makine" yolu Remote Control'dür ve Anthropic sunucuları üzerinden geçer. Bu proje, yalnızca
-> LAN içinde kalan bir alternatiftir. Belgelenmemiş bir yerel protokole dayanır; bkz. [docs/PROTOCOL.md](docs/PROTOCOL.md).
+macOS, Linux ve Windows'ta çalışır; makineler karışık olabilir (Mac ↔ Windows gibi).
 
-## Nasıl çalışır
+## Kurulum
 
-```
-Makine A                                   Makine B
-oturum X ──SendMessage "macB/Y"──▶ proxy(macB/Y) ──HTTP──▶ relay B ──socket/pipe──▶ oturum Y
-oturum X ◀──socket/pipe── relay A ◀──HTTP── proxy(macA/X) ◀──SendMessage "macA/X"── oturum Y
-```
+Gereken: **Python 3.9+** ve **git**. Her makinede iki adım.
 
-Makineler arası taşıma HTTP'dir, bu yüzden macOS, Linux ve Windows makineler karışık eş olabilir. Yerel uç nokta
-(oturumun dinlediği yer) işletim sistemine göre değişir:
+### 1. Kur
 
-| | Yerel uç nokta | Otomatik başlatma | Kurulum |
-|---|---|---|---|
-| macOS | Unix socket `/tmp/cc-socks/<pid>.sock` | launchd (`KeepAlive`) | `install.sh` |
-| Linux | Unix socket `/tmp/cc-socks/<pid>.sock` | `systemd --user` (`Restart=always`) | `install.sh` |
-| Windows | named pipe `\\.\pipe\LOCAL\cc-msg-<hex>` | Başlangıç klasörü (çökünce yeniden başlamaz) | `install.ps1` |
-
-Bu fark `relay.py` içindeki tek "platform katmanında" toplanır; geri kalan kod platformdan habersizdir.
-
-Her makinede bir `peerlink up` çalışır. Relay, eş makinelerin oturum listesini çeker ve her uzak
-oturum için yerel bir **proxy oturum** süreci başlatır. Proxy, Claude Code'un oturum kayıt defterine
-(`~/.claude/sessions/`) gerçek bir oturum gibi kaydolur ve kendi socket'inde (Windows'ta pipe'ında) dinler.
-Proxy'ye yazılan çerçeve HTTP ile karşı relay'e gider; karşı relay onu hedef oturumun socket'ine
-native protokolle teslim eder. Teslimatta `from` alanı, gönderenin karşı taraftaki proxy'sine yeniden
-yazılır; cevap bu sayede aynı yoldan döner. Aynı yoldan alıcının makbuzları da döner: mesaj alıcıda
-onay için tutulursa, reddedilirse, süresi dolarsa ya da düşerse gönderen Claude bunu native olarak görür
-(normal teslimde makbuz yoktur). Proxy'ler hedefin idle/busy durumunu da aynalar.
-
-## Hızlı başlangıç (iki makine)
-
-Her iki makinede de aynı gizli anahtar, karşı tarafın IP'si ve makineye özgü bir etiket gerekir. Etiket,
-uzak oturumların `ListAgents` çıktısında nasıl görüneceğini belirler (`macB/Super Frontend`).
+**macOS / Linux** (Terminal):
 
 ```bash
-# bir kez, herhangi bir makinede: ortak gizli anahtar üret
-openssl rand -hex 24
+curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh | bash
 ```
 
-Anahtar makineye değil, eşleşmeye aittir: **tek anahtar üretilir ve her makinede aynısı kullanılır.**
-Her makine kendi anahtarını üretirse relay'ler birbirine 401 döner (`peerlink doctor` bunu
-"gizli anahtar uyuşmuyor" diye gösterir).
-
-```bash
-# Makine A (192.168.1.10)
-curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh \
-  | bash -s -- --secret <ANAHTAR> --peer 192.168.1.20 --label macA --autostart
-```
-
-```bash
-# Makine B (192.168.1.20)
-curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh \
-  | bash -s -- --secret <ANAHTAR> --peer 192.168.1.10 --label macB --autostart
-```
-
-`--autostart` relay'i oturum açılışında otomatik başlayacak şekilde kaydeder (macOS, Linux, Windows); istemiyorsan bayrağı atla,
-relay yine arka planda başlar ama yeniden başlatmada `peerlink up -d` gerekir.
-Kurulum bittiğinde relay arka planda çalışır ve `peerlink doctor` çıktısı görünür; her iki makinede de
-"HAZIR" diyorsa iş tamam. Komut tekrar çalıştırılabilir: var olan kurulumu günceller, PATH'i onarır, config'i
-yeniden yazar ve relay'i yeniden başlatır.
-
-`bootstrap.sh` repoyu `~/.peerlink` altına klonlar (veya günceller) ve `install.sh`'i çalıştırır:
-`~/.local/bin/peerlink` komutu (PATH'te değilse `~/.zshrc`/`~/.bashrc`'ye bir kez eklenir), `~/.claude/skills/peerlink` skill symlink'i ve
-`~/.config/peerlink/config.json`. Bağımlılık yok; pipx varsa onu kullanır, yoksa klona işaret eden bir
-sarmalayıcı yazar. Python 3.9+ ve git yeter.
-
-`peerlink up -d` relay'i arka planda başlatır (log `~/.peerlink.log`); `peerlink down` durdurur,
-`peerlink restart` config değişince yeniden başlatır. Birkaç saniye sonra `peerlink who` eşi `UP` göstermeli.
-
-### Windows
-
-PowerShell'de (yönetici izni gerekmez; Python 3.9+ ve git yeter):
+**Windows** (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.ps1 -OutFile $env:TEMP\pl.ps1
-& $env:TEMP\pl.ps1 -Secret <ANAHTAR> -Peer 192.168.1.10 -Label winA -Autostart
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.ps1)))
 ```
 
-`install.ps1` `~\.local\bin\peerlink.cmd` komutunu (kullanıcı PATH'ine eklenir), `~\.claude\skills\peerlink` junction'ını
-ve `~\.config\peerlink\config.json`'ı (yalnızca bu kullanıcıya açık) kurar. Diğer makinelerin relay'e ulaşması için
-Windows güvenlik duvarında gelen TCP 7437'ye izin ver (`peerlink doctor` hazır komutu yazar; Özel ağ profili önerilir):
+Bu komut `peerlink` komutunu ve Claude Code skill'ini kurar. Henüz hiçbir makineyle bağlamaz. Bittikten sonra
+**yeni bir terminal aç** (komutun tanınması için).
+
+### 2. Bağla
+
+```
+peerlink setup
+```
+
+Üç şey sorar:
+
+| Soru | Ne yazacaksın |
+|---|---|
+| **Bu makinenin adı** | Kısa bir ad: `macA`, `ofis-pc`. Diğer makinelerde oturumların `macA/<oturum>` diye görünür. Her makinede farklı olmalı. |
+| **Gizli anahtar** | Tüm makinelerde **aynı** olan bir parola. **İlk makinede boş bırak:** yeni bir anahtar üretip ekranda gösterir. **Diğer makinelerde** o anahtarı yaz (yazarken görünmez, yapıştırabilirsin). |
+| **Karşı makinenin IP'si** | Bağlanacağın makinenin yerel IP'si, örneğin `192.168.1.20`. Birden fazlaysa virgülle ayır. |
+
+Sonra config'i yazar, relay'i başlatır, isterse oturum açılışında otomatik başlamasını ayarlar ve kontrol çıktısı verir.
+`HAZIR` yazıyorsa o makine tamamdır.
+
+IP'yi öğrenmek için karşı makinede: macOS `ipconfig getifaddr en0` · Linux `hostname -I` · Windows `ipconfig`
+(IPv4 adresi).
+
+### İki makine örneği
+
+Mac'in IP'si `192.168.1.10`, Windows'unki `192.168.1.20`.
+
+| | Mac'te `peerlink setup` | Windows'ta `peerlink setup` |
+|---|---|---|
+| Ad | `macA` | `winB` |
+| Anahtar | boş bırak, çıkan anahtarı not al | Mac'te çıkan anahtarı yaz |
+| IP | `192.168.1.20` | `192.168.1.10` |
+
+Her makine **diğerinin** IP'sini girer. Üç makine olursa her biri diğer ikisini girer.
+
+### Windows: güvenlik duvarı
+
+Diğer makinelerin Windows'a ulaşabilmesi için gelen bağlantıya izin ver (bir kez, **yönetici** PowerShell'de).
+Yapmazsan mesajlar yalnızca Windows'tan çıkar, geri dönmez:
 
 ```powershell
 New-NetFirewallRule -DisplayName peerlink -Direction Inbound -Protocol TCP -LocalPort 7437 -Action Allow -Profile Private
 ```
 
-### Otomatik başlatma
-
-```bash
-peerlink autostart on        # ya da kurulum satırına --autostart / -Autostart ekle
-```
-
-- **macOS:** launchd kullanıcı servisi (`~/Library/LaunchAgents/com.peerlink.plist`): oturum açılışında başlar,
-  çökerse yeniden başlatılır, `sudo` gerekmez. Repo `~/Documents`, `~/Desktop` ya da `~/Downloads` altındaysa launchd
-  oradan okuyamaz (macOS gizlilik koruması); `autostart on` bu durumda `~/.peerlink` altına bir çalışma kopyası
-  klonlar ve servisi oradan çalıştırır.
-- **Linux:** `systemd --user` servisi (`~/.config/systemd/user/peerlink.service`, `Restart=always`). Oturum açmadan
-  da başlaması için bir kez `loginctl enable-linger $USER` gerekir.
-- **Windows:** Başlangıç klasörüne gizli çalışan bir `peerlink.vbs`. `schtasks /SC ONLOGON` yönetici izni
-  istediği için kullanılmaz. Süreci denetlemez: relay çökerse bir sonraki oturum açılışına dek yeniden başlamaz.
-
-`up`/`down`/`restart` servisi tanır: `down` servisi çıkarır (autostart açık kalır), `restart` servisi yeniden
-başlatır, `autostart off` servisi kaldırır, `autostart status` durumu gösterir. `down` relay'i her platformda
-yerel `POST /shutdown` ile zarif durdurur (Windows'ta sinyal yoktur), olmazsa süreci sonlandırır.
-
-### Güncelleme
-
-```bash
-peerlink update              # git pull + kurulumu yenile + relay'i yeniden başlat
-```
-
-### Karşı makinedeki Claude oturumunun yapması gereken bir şey yok
-
-Relay çalıştığı sürece oradaki her oturum otomatik olarak bu makinede `macB/<ad>` olarak görünür;
-oturumun yeniden başlatılması, bir ayar açılması veya skill kurulması gerekmez. Skill yalnızca mesajı
-**gönderen** tarafın Claude'una yardım eder: uzak oturumları nasıl bulacağını ve relay'i nasıl teşhis
-edeceğini bilir. Alıcı taraf mesajı yerel bir peer'dan gelmiş gibi alır.
-
-Oturumlara ad vermek işi kolaylaştırır: `claude --name "API"` ya da oturum içinde `/rename API`. Adsız
-oturumlar `session-<pid>` olarak listelenir.
-
-### Elle kurulum
-
-```bash
-git clone https://github.com/mehmetraufoguz/peerlink.git && cd peerlink
-./install.sh --secret <ANAHTAR> --peer 192.168.1.20 --label macA   # argümansız: config'e dokunmaz
-```
-
-Windows'ta `.\install.ps1 -Secret <ANAHTAR> -Peer 192.168.1.20 -Label winA`. Kurulum yapmadan da çalışır:
-`python3 -m peerlink <komut>` (Windows: `python -m peerlink <komut>`, repo kökünden).
+Ağın "Özel" olmalı (`Get-NetConnectionProfile` çıktısında `NetworkCategory : Private`). "Public" ise komuttaki
+`-Profile Private` yerine `-Profile Any` yaz.
 
 ## Kullanım
 
-```bash
-peerlink up -d                                   # relay'i arka planda başlat (log ~/.peerlink.log); -d'siz ön planda
-peerlink down / restart                          # durdur / config değişince yeniden başlat
-peerlink who                                     # relay durumu, yerel oturumlar, proxy'ler, eşlerdeki oturumlar
-peerlink who --host 192.168.1.20                 # yalnızca o makinenin oturumları
-peerlink send macB/"Super Frontend" "merhaba"    # proxy'siz tek seferlik gönderim (cevap dönmez)
-peerlink doctor                                  # python, config, relay, eşler (401 / zaman aşımı / reddedildi), ölü proxy'ler
-peerlink autostart on|off|status                 # oturum açılışında otomatik başlat (launchd / systemd --user / Windows Başlangıç)
-peerlink update                                  # repoyu güncelle, kurulumu yenile, relay'i yeniden başlat
-peerlink peer add Ayse-MacBook.local             # eş ekle / rm / ls  (relay çalışıyorsa kendiliğinden yeniden başlar)
-peerlink label rauf                              # etiketi göster/değiştir
-peerlink secret --generate | peerlink secret     # anahtar üret ya da gizli sorarak kaydet (ps/geçmişe düşmez)
-peerlink config                                  # config'i göster (anahtar maskeli)
-peerlink clean                                   # ölü proxy kayıtlarını temizle
+Bağlandıktan sonra Claude Code oturumunda:
+
+1. `ListAgents` çağır: `macB/Super Frontend` gibi eğik çizgili satırlar uzak oturumlardır.
+2. `SendMessage` ile `to` alanına o adı aynen yaz. Cevap aynı yoldan gelir.
+
+Oturumlara ad vermek işi kolaylaştırır: `claude --name "API"` ya da oturum içinde `/rename API`. Adsız oturumlar
+`session-<pid>` olarak listelenir. Karşı makinedeki oturumun hiçbir şey yapması gerekmez; orada relay çalışıyor olması yeter.
+
+### Komutlar
+
+| Komut | Ne yapar |
+|---|---|
+| `peerlink setup` | Bu makineyi bağlar (ad, anahtar, IP sorar), relay'i başlatır |
+| `peerlink who` | Relay durumu, yerel oturumlar, uzak oturumlar |
+| `peerlink doctor` | Kurulumu denetler, sorun varsa ne yapacağını söyler |
+| `peerlink peer add <IP>` / `peer rm <IP>` / `peer ls` | Bağlı makineleri yönet (relay kendiliğinden yeniden başlar) |
+| `peerlink up -d` / `down` / `restart` | Relay'i başlat / durdur / yeniden başlat |
+| `peerlink autostart on` / `off` / `status` | Oturum açılışında otomatik başlat |
+| `peerlink update` | Son sürüme güncelle |
+| `peerlink label [ad]` / `secret` / `config` | Adı göster-değiştir / anahtarı değiştir / config'i göster |
+| `peerlink send macB/"Oturum" "metin"` | Relay'siz tek seferlik mesaj (cevap dönmez) |
+| `peerlink clean` | Ölü kayıtları temizle |
+
+Yeni bir makine eklemek için yeni makinede kur ve `peerlink setup` çalıştır; mevcut makinelerde yalnızca
+`peerlink peer add <yeni makinenin IP'si>` yeterli.
+
+### Otomatik başlatma
+
+`peerlink setup` bunu sorar; sonradan `peerlink autostart on`. macOS'ta launchd, Linux'ta `systemd --user`
+(oturum açmadan başlaması için bir kez `loginctl enable-linger $USER`), Windows'ta Başlangıç klasörü kullanılır.
+macOS ve Linux relay'i çökerse yeniden başlatır; Windows'ta bir sonraki oturum açılışını bekler.
+
+### Güncelleme
+
+```
+peerlink update
 ```
 
-### Yeni kişi eklemek
+## Sorun giderme
 
-Kurulumu tekrar koşmak gerekmez. Yeni makine kurulumu her zamanki tek satırla yapılır (aynı anahtar, mevcut
-makinelerin Bonjour adları `--peer` ile); mevcut makinelerde ise sadece:
+Önce `peerlink doctor` çalıştır; sorunu ve çözümü yazar. Sık karşılaşılanlar:
 
-```bash
-peerlink peer add Ayse-MacBook.local
+| Belirti | Sebep ve çözüm |
+|---|---|
+| `peerlink` komutu bulunamadı | Yeni bir terminal aç. Olmazsa: `python3 -m peerlink ...` (Windows: `python -m peerlink ...`) |
+| `eş ... 401` | Makinelerdeki anahtar farklı. `peerlink secret` ile aynısını gir |
+| `eş ... zaman aşımı` | IP yanlış, makine kapalı ya da güvenlik duvarı 7437'yi kesiyor (Windows: yukarıdaki kural) |
+| `eş ... bağlantı reddedildi` | Makine açık ama orada relay çalışmıyor (`peerlink up -d`) |
+| `eş etiketi seninle aynı` | İki makine aynı adı seçmiş; birinde `peerlink label <yeni ad>` |
+| Mesaj gidiyor, cevap dönmüyor | Karşı makine bu makineye ulaşamıyor: Windows güvenlik duvarı ya da yanlış ağ kartı. Çok ağ kartı olan Windows'ta config'e `"advertise": "<bu makinenin IP'si>"` ekle ve `peerlink restart` |
+| Uzak oturumlar `ListAgents`'ta yok | 5 saniye bekle; olmazsa `peerlink who` ve `peerlink doctor` |
+
+Log dosyası: `~/.peerlink.log`.
+
+## Nasıl çalışır
+
+```
+Makine A                                     Makine B
+oturum X ──SendMessage "B/Y"──▶ proxy(B/Y) ──HTTP──▶ relay B ──▶ oturum Y
+oturum X ◀── relay A ◀──HTTP── proxy(A/X) ◀──SendMessage "A/X"── oturum Y
 ```
 
-Relay kendiliğinden yeniden başlar, birkaç saniye içinde `ayse/...` oturumları görünür. Çıkarmak için `peer rm`.
-Etiketler makine başına benzersiz olmalı; gizli anahtar grup başına tektir (herkes herkese güvenir).
+Her makinede bir relay çalışır. Relay, bağlı makinelerin oturum listesini çeker ve her uzak oturum için yerel bir
+**proxy oturum** başlatır; proxy, Claude Code'un oturum kayıt defterine (`~/.claude/sessions/`) gerçek bir oturum
+gibi kaydolur. Proxy'ye yazılan mesaj HTTP ile karşı relay'e gider, o da hedef oturuma Claude Code'un kendi yerel
+protokolüyle teslim eder. Cevaplar ve alıcının makbuzları (mesaj onay için tutuldu, reddedildi, süresi doldu, düştü)
+aynı yoldan döner.
 
-### `peers` nasıl çalışır
+Makineler arası taşıma HTTP'dir (port 7437), bu yüzden işletim sistemleri karışık olabilir. Yalnızca makinenin
+**içindeki** uç nokta işletim sistemine göre değişir:
 
-`--peer HOST[:PORT]` tekrarlanabilir; config'te `peers` bir listedir. Her giriş **tek bir makinedir**, aralık ya
-da CIDR yoktur ve otomatik keşif yapılmaz. `HOST` bir IP ya da ad olabilir; Mac'ler arasında IP yerine Bonjour adı
-kullanmak IP değişimlerine dayanıklıdır: `--peer Kazim-MacBook-Pro.local` (adı karşı makinede `hostname` ile
-öğren; `.local` adları macOS'ta ek kurulum gerektirmeden çözülür, Linux'ta Avahi gerekir). Relay her 5 saniyede listedeki her eşe `/sessions` sorar ve oradaki
-oturumları aynalar. Üç makine için her makinede diğer ikisi listelenir. Port verilmezse 7437. Eşin kendi etiketi
-(`label`) proxy adlarının önekidir ve makine başına benzersiz olmalıdır; `peerlink doctor` çakışmayı yakalar.
+| | Yerel uç nokta | Otomatik başlatma |
+|---|---|---|
+| macOS | Unix socket `/tmp/cc-socks/<pid>.sock` | launchd |
+| Linux | Unix socket `/tmp/cc-socks/<pid>.sock` | systemd --user |
+| Windows | named pipe `\\.\pipe\LOCAL\cc-msg-<hex>` | Başlangıç klasörü |
 
-Relay çalıştıktan birkaç saniye sonra bir Claude Code oturumunda `ListAgents` çağır; `macB/...` satırları
-belirir. `SendMessage` ile adı aynen kullanarak yaz.
-
-Tek makinede deneme için relay kendi kendine eş olabilir:
-
-```bash
-peerlink up --secret test --peer 127.0.0.1:7437 --bind 127.0.0.1 --label remote
-```
-
-## Claude Code skill'i
-
-[skills/peerlink/SKILL.md](skills/peerlink/SKILL.md), bir Claude Code oturumuna uzak oturumları nasıl
-bulacağını, mesaj atacağını ve relay'i nasıl kuracağını/teşhis edeceğini öğretir. Skill kendi kendine yeter:
-`scripts/ensure.sh` peerlink'in kurulu olup olmadığını denetler, değilse `bootstrap.sh` ile kurar, sonra
-`peerlink doctor` çalıştırır. Yani skill'i tek başına kuran bir oturum da işi sıfırdan tamamlayabilir.
-
-```bash
-npx skills add mehmetraufoguz/peerlink -g          # yalnızca skill (kod yok; ilk kullanımda ensure.sh kurar)
-./install.sh                                        # repo'dan: ~/.claude/skills/peerlink -> bu klasöre symlink
-```
-
-[skills.sh](https://skills.sh) dizini ayrı bir yayınlama adımı istemez; `npx skills add <owner/repo>`
-çalıştırıldıkça anonim telemetriyle otomatik listelenir. Skill, [Agent Skills](https://agentskills.io)
-spesifikasyonuna uyar (`skills/<ad>/SKILL.md`, `name` klasör adıyla aynı).
+Bu fark `peerlink/relay.py` içindeki tek bir "platform katmanında" toplanır. Protokol Claude Code tarafından
+belgelenmemiştir; gözlemle çıkarılmış biçimi [docs/PROTOCOL.md](docs/PROTOCOL.md) anlatır.
 
 ## Güvenlik
 
-- HTTP düz metindir. Yalnızca güvendiğin ağda kullan; gerekirse önüne TLS reverse proxy koy.
-- Tüm istekler paylaşılan gizli anahtarla (`X-Peerlink-Secret`) doğrulanır. `/health` anahtarsızdır ve yalnızca etiket/sürüm döner.
+- Tüm istekler paylaşılan gizli anahtarla (`X-Peerlink-Secret`) doğrulanır. Anahtar yalnızca bu kullanıcının
+  okuyabildiği config dosyasında durur, loga yazılmaz.
+- HTTP düz metindir: yalnızca güvendiğin ağda kullan, gerekirse önüne TLS reverse proxy koy.
 - Uzak oturuma mesaj göndermek, o makinedeki Claude'u kullanıcısı adına çalıştırabilir. Claude Code'un
-  `crossSessionInbound` ayarı (`accept`/`hold`/`refuse`) bu mesajlar için de geçerlidir; relay'den gelenler
-  yerel bir peer'dan gelmiş gibi görünür.
+  `crossSessionInbound` ayarı (`accept` / `hold` / `refuse`) bu mesajlar için de geçerlidir.
 - Proxy'ler kendi rastgele token'larıyla kaydolur; uzak oturumların gerçek token'ları ağa çıkmaz.
 
 ## Sınırlar
 
-- Claude Code 2.1.296 ile test edildi. Kayıt defteri biçimi veya socket protokolü değişirse bozulabilir;
-  `scripts/probe_listener.py` ile yeniden doğrulanır.
-- Eş keşfi statik (`peers` listesi). mDNS yok.
-- `notify_when_idle` gibi makine-içi özellikler proxy üzerinden çalışmaz.
-- macOS'ta geliştirildi ve gerçek iki Mac arasında doğrulandı. Windows (Claude Code 2.1.325, Desktop) bu makinede
-  gerçek bir oturumla doğrulandı (named pipe, teslimat ve cevap yolu); makineler arası Mac↔Windows ve Linux
-  (`systemd --user`, socket dizini `/run/user/<uid>/cc-socks`) henüz canlı denenmedi.
-- Windows'ta alıcı Claude'un makbuz/cevap pid doğrulamasının (macOS `LOCAL_PEERPID` karşılığı) gerçek Claude'da
-  nasıl çalıştığı gözlenmedi; proxy yine de teslimatı `from` pipe'ını dinleyen süreçten yapar.
+- Claude Code 2.1.296 (macOS) ve 2.1.325 (Windows) ile gözlendi. Kayıt defteri biçimi ya da protokol değişirse
+  bozulabilir; `scripts/probe_listener.py` (Windows: `probe_listener_win.py`) ile yeniden doğrulanır.
+- İki Mac arasında gerçek oturumlarla denendi. Windows bu makinede gerçek oturumla denendi; Mac ↔ Windows ve Linux
+  henüz canlı denenmedi.
+- Makineler elle girilen IP ile bağlanır; otomatik keşif yok.
+- `notify_when_idle` gibi makine-içi özellikler uzak oturumlarda çalışmaz.
 
-## Test
+## Geliştirici
 
-Gerçek oturum gerektirmez. Bkz. [docs/TESTING.md](docs/TESTING.md).
+```
+git clone https://github.com/mehmetraufoguz/peerlink.git && cd peerlink
+python3 -m peerlink setup        # kurmadan doğrudan çalıştır (Windows: python -m peerlink)
+python3 scripts/receipt_test.py  # testler: gerçek oturum gerekmez
+```
 
-## Lisans
-
-MIT
+Testler ve elle denemeler: [docs/TESTING.md](docs/TESTING.md). Claude Code skill'i: [skills/peerlink](skills/peerlink/SKILL.md)
+(`npx skills add mehmetraufoguz/peerlink -g` ile tek başına da kurulur). Lisans: MIT.

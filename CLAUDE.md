@@ -18,12 +18,16 @@ macOS, Linux ve Windows desteklenir.
   `scripts/roundtrip_test.py` elle gidiş-dönüş içindir. Adımlar `docs/TESTING.md`.
 - Alıcı Claude makbuzu/cevabı yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynı pid ise yazar:
   alıcıya teslimatı daima `from`'daki proxy süreci yapmalı (`deliver_via_proxy`), relay sürecinin kendisi değil.
-- Skill: `skills/peerlink/SKILL.md`; `install.sh` bunu `~/.claude/skills/` altına symlink'ler. Skill `npx skills add` ile
+- Kurulum betikleri (`install.sh` / `install.ps1`, `bootstrap.*`) yalnızca kurar (komut + skill) ve argüman almaz;
+  makineleri bağlamak ayrı ve etkileşimli: `peerlink setup` (ad, gizli anahtar, karşı IP sorar). Anahtar komut satırına
+  yazdırılmaz.
+- Skill: `skills/peerlink/SKILL.md`; `install.sh` bunu `~/.claude/skills/` altına symlink'ler (Windows: junction). Skill `npx skills add` ile
   tek başına da kurulabilir; `skills/peerlink/scripts/` içindeki betikler repo'nun geri kalanına bağımlı olmamalı
   (kod yoksa `bootstrap.sh` URL'sinden kurarlar).
-- Gizli anahtar hiçbir zaman loga veya çıktıya yazılmaz.
+- Gizli anahtar hiçbir zaman loga veya çıktıya yazılmaz (tek istisna: `peerlink setup` / `secret --generate`, yeni
+  ürettiği anahtarı kullanıcı diğer makineye taşısın diye bir kez terminale yazar).
 - Commit mesajları Conventional Commits: `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`; kırıcı değişiklikte
   `!` ve `BREAKING CHANGE:` gövdesi. Özet satırı İngilizce, emirsiz, 72 karakter altı.
-- `peerlink autostart on`: launchd servisi. Repo `~/Documents` altındaysa (geliştirme makinesi) servis `~/.peerlink`
+- `peerlink autostart on` macOS'ta launchd servisidir (Linux: systemd --user, Windows: Başlangıç klasörü). Repo `~/Documents` altındaysa (geliştirme makinesi) servis `~/.peerlink`
   çalışma kopyasından çalışır; o kopya bu repodan klonlanır ve `autostart on`/`update` ile `git pull` edilir. Yani
   bu repoda commit'lenmemiş değişiklik servise yansımaz.
