@@ -42,6 +42,21 @@ yazar ve bağlantıyı kapatır. Ack beklemez.
   `from` ve `from-name` değerlerini karşı taraftaki proxy'ye göre yeniden yazar.
 - `msg_id` tekrarları alıcı tarafında "duplicate" olarak düşürülebilir; relay orijinal `msg_id`'yi korur.
 
+## Windows (Claude Code 2.1.325, Desktop; `scripts/probe_listener_win.py` ile doğrulandı)
+
+Tel formatı (auth satırı + mesaj satırı, NDJSON, ack yok) macOS ile aynı; fark taşıma ve kayıt alanlarında:
+
+- `messagingSocketPath` Unix socket değil **named pipe**: `\\.\pipe\LOCAL\cc-msg-<32 hex>`. Python'un Windows
+  derlemesinde `socket.AF_UNIX` yok; istemci `open(path, "r+b", buffering=0)`, sunucu ctypes ile `CreateNamedPipeW`.
+- `.key` dosya adındaki hash = `sha256(messagingSocketPath.lower())` (küçük harfe çevrilmiş yol). macOS'ta ham yol.
+- Registry `pidDomain`: `win32:<hostname küçük harf>`; `.key` içinde `procStartFt` (FILETIME, 100 ns), `procStart` yerine;
+  registry JSON'unda `procStart` da aynı FILETIME dizesi.
+- `from` adresi `uds:\\.\pipe\LOCAL\cc-msg-<hex>` biçiminde: `uds:` öneki korunuyor, JSON'da ters eğik çizgiler kaçışlı.
+- Alıcı pipe'a her ListAgents yoklamasında baytsız bağlanıp kapatır (macOS'takiyle aynı).
+- Eşdeğer peer pid: `GetNamedPipeClientProcessId` (macOS `LOCAL_PEERPID` yerine). Makbuz `wrong-endpoint` kısıtı Windows'ta
+  henüz canlı doğrulanmadı.
+- `ps`, `os.kill(pid, 0)`, `launchctl`, `/tmp/cc-socks` Windows'ta yok; relay'in bunlara dayanan yerleri taşınmalı.
+
 ## Kontrol çerçeveleri (`type:"control"`)
 
 Aşağıdakiler Claude Code 2.1.296 ve 2.1.321 binary'lerinin okunmasından çıkarıldı (canlı yakalanmadı).

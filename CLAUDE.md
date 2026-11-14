@@ -1,14 +1,20 @@
 # peerlink
 
 Claude Code oturumlarını LAN üzerinden mesajlaştıran relay. Tek dosya mantık: `peerlink/relay.py`.
-Bağımlılık yok, Python 3.9+. Çalıştır: `python3 -m peerlink <komut>` veya kurulu `peerlink`.
+Bağımlılık yok, Python 3.9+. Çalıştır: `python3 -m peerlink <komut>` (Windows: `python -m peerlink`) veya kurulu `peerlink`.
+macOS, Linux ve Windows desteklenir.
 
 - Protokol belgelenmemiş; `docs/PROTOCOL.md` gözlemle çıkarılmış tel formatını anlatır. Claude Code sürümü
   değişince `scripts/probe_listener.py` ile yeniden doğrula.
 - `relay.py` içindeki `proxy` alt komutu relay tarafından `sys.executable <dosya> proxy ...` ile spawn edilir;
   modül kendi içinde kalmalı (relative import ekleme).
+- İşletim sistemine bağlı her şey (IPC: Unix socket / Windows named pipe, süreç yardımcıları, servis: launchd /
+  systemd / Windows Başlangıç) `relay.py` içindeki "platform layer" bölümünde ve `SERVICE` sınıflarında toplanır;
+  geri kalan koda `socket.AF_UNIX`, `os.kill(pid, 0)` (Windows'ta süreci SONLANDIRIR!), `ps`, `launchctl`, `/tmp`,
+  `start_new_session`, `chmod` gibi platforma özgü çağrı ekleme; arayüzü genişlet. Dosya okuyup yazarken `encoding="utf-8"`
+  ver (`read_json`/`write_json`). Windows'ta pipe yolları ters eğik çizgi içerir: `re.sub` yerine koyma dizesinde lambda kullan.
 - Testler gerçek oturum gerektirmez: `python3 scripts/receipt_test.py` izole (geçici dizin) relay + sahte oturumlarla
-  mesaj ve makbuz yollarını doğrular, çalışan relay'e dokunmaz; değişiklikten sonra bunu çalıştır.
+  mesaj ve makbuz yollarını doğrular, çalışan relay'e dokunmaz; değişiklikten sonra bunu çalıştır (mümkünse her platformda; yeşil sonuç diğer platform için kanıt değil).
   `scripts/roundtrip_test.py` elle gidiş-dönüş içindir. Adımlar `docs/TESTING.md`.
 - Alıcı Claude makbuzu/cevabı yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynı pid ise yazar:
   alıcıya teslimatı daima `from`'daki proxy süreci yapmalı (`deliver_via_proxy`), relay sürecinin kendisi değil.

@@ -5,14 +5,18 @@ Gerçek Claude oturumu gerekmez. Tüm komutlar repo kökünden.
 ## Otomatik: makbuz dönüş yolu
 
 ```bash
-python3 scripts/receipt_test.py        # çıkış kodu 0 = hepsi geçti, ~5 sn
+python3 scripts/receipt_test.py        # çıkış kodu 0 = hepsi geçti, ~8 sn   (Windows: python scriptseceipt_test.py)
 ```
+
+macOS, Linux ve Windows'ta aynı betik çalışır: taşıma relay'in kendi platform katmanından (`relay.ipc_listen` /
+`ipc_connect`: Unix socket ya da Windows named pipe) geldiği için test, üretimle aynı kodu sınar. Her platformda
+ayrıca çalıştır; bir platformdaki yeşil sonuç diğeri için kanıt değildir.
 
 Relay, proxy'ler ve iki sahte oturum geçici bir dizinde (`PEERLINK_SESS_DIR`, `PEERLINK_SOCK_DIR`) çalışır; gerçek
 `~/.claude/sessions`, `/tmp/cc-socks`, `~/.config/peerlink` ve çalışan relay'e dokunulmaz. Sahte alıcı gerçek Claude'un
 makbuz davranışını taklit eder, pid kısıtı dahil. Doğrular: `held`→`delivered`, `denied`, `dropped` (+`dropped_msg_ids`)
 makbuzları göndericiye ulaşır; cevap yolu çalışır; teslimatı `from` socket'ini tutan proxy yapar; makbuz olmayan
-`control` çerçeveleri iletilmez. Test teslimatı relay'e geri çevirirsen (örn. `hand_over` içinde `if px:` → `if False:`)
+`control` çerçeveleri iletilmez; `POST /shutdown` relay'i durdurur ve proxy kayıtlarını siler. Test teslimatı relay'e geri çevirirsen (örn. `hand_over` içinde `if px:` → `if False:`)
 pid kısıtı denetiminde ve makbuz beklemede düşmelidir; düşmüyorsa test bir şey ölçmüyordur.
 
 Gerçek Claude ile elle doğrulama: alıcı oturumu `claude --settings '{"crossSessionInbound":"hold"}'` ile başlat,
@@ -55,3 +59,21 @@ Gerçek oturumla doğrulama: relay çalışırken bir Claude Code oturumunda `Li
 
 `scripts/socat_peer.py`, uzak socket'i TCP ile tünelleyip sahte peer olarak kaydeder. Tek yönlüdür
 (cevap yolu yok) ve uzak token'ın elle kopyalanmasını gerektirir; yalnızca karşılaştırma amaçlı tutuluyor.
+
+## Windows: canlı oturumla loopback
+
+Gerçek bir Claude oturumuna karşı (kendi kendine eş, yalnızca 127.0.0.1; güvenlik duvarı gerekmez):
+
+```powershell
+$env:PEERLINK_SECRET = "gecici-test-anahtari-12345"
+python -m peerlink up -d --bind 127.0.0.1 --advertise 127.0.0.1 --label winself --peer 127.0.0.1:7437 --interval 2
+python -m peerlink who            # "winself/<oturum adi>" proxy'si görünmeli
+# oturumda: ListAgents -> SendMessage "winself/<oturum adi>"  (mesaj o oturumun kendisine döner; log: ~\.peerlink.log)
+python -m peerlink down
+```
+
+Log'da `delivered to ... from winself/...` görünmeli; `proxy üzerinden teslim edilemedi` görünüyorsa proxy
+eşzamanlı çalışmıyor demektir (tekrar teslimat ve "dropped" makbuzu üretir).
+
+`scripts/probe_listener_win.py`: Windows'ta sahte bir peer (named pipe dinler, gelen baytları ve gönderenin pid'ini
+log'a yazar); Claude Code sürümü değişince tel formatını yeniden doğrulamak için.

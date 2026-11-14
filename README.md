@@ -4,7 +4,8 @@ Claude Code oturumlarını **aynı LAN'daki başka bilgisayarlarla** mesajlaşt�
 oturumlar bu makinede `ListAgents` çıktısında `<etiket>/<oturum adı>` olarak görünür ve normal
 `SendMessage` ile yazılır; cevaplar da geri döner. Anthropic sunucularından geçmez, internet gerekmez.
 
-> Claude Code'un yerleşik oturumlar arası mesajlaşması yalnızca aynı makinede çalışır (Unix domain socket).
+> Claude Code'un yerleşik oturumlar arası mesajlaşması yalnızca aynı makinede çalışır (macOS/Linux'ta Unix domain
+> socket, Windows'ta named pipe).
 > Resmi "başka makine" yolu Remote Control'dür ve Anthropic sunucuları üzerinden geçer. Bu proje, yalnızca
 > LAN içinde kalan bir alternatiftir. Belgelenmemiş bir yerel protokole dayanır; bkz. [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -12,13 +13,24 @@ oturumlar bu makinede `ListAgents` çıktısında `<etiket>/<oturum adı>` olara
 
 ```
 Makine A                                   Makine B
-oturum X ──SendMessage "macB/Y"──▶ proxy(macB/Y) ──HTTP──▶ relay B ──unix socket──▶ oturum Y
-oturum X ◀──unix socket── relay A ◀──HTTP── proxy(macA/X) ◀──SendMessage "macA/X"── oturum Y
+oturum X ──SendMessage "macB/Y"──▶ proxy(macB/Y) ──HTTP──▶ relay B ──socket/pipe──▶ oturum Y
+oturum X ◀──socket/pipe── relay A ◀──HTTP── proxy(macA/X) ◀──SendMessage "macA/X"── oturum Y
 ```
+
+Makineler arası taşıma HTTP'dir, bu yüzden macOS, Linux ve Windows makineler karışık eş olabilir. Yerel uç nokta
+(oturumun dinlediği yer) işletim sistemine göre değişir:
+
+| | Yerel uç nokta | Otomatik başlatma | Kurulum |
+|---|---|---|---|
+| macOS | Unix socket `/tmp/cc-socks/<pid>.sock` | launchd (`KeepAlive`) | `install.sh` |
+| Linux | Unix socket `/tmp/cc-socks/<pid>.sock` | `systemd --user` (`Restart=always`) | `install.sh` |
+| Windows | named pipe `\\.\pipe\LOCAL\cc-msg-<hex>` | Başlangıç klasörü (çökünce yeniden başlamaz) | `install.ps1` |
+
+Bu fark `relay.py` içindeki tek "platform katmanında" toplanır; geri kalan kod platformdan habersizdir.
 
 Her makinede bir `peerlink up` çalışır. Relay, eş makinelerin oturum listesini çeker ve her uzak
 oturum için yerel bir **proxy oturum** süreci başlatır. Proxy, Claude Code'un oturum kayıt defterine
-(`~/.claude/sessions/`) gerçek bir oturum gibi kaydolur ve `/tmp/cc-socks/<pid>.sock` üzerinde dinler.
+(`~/.claude/sessions/`) gerçek bir oturum gibi kaydolur ve kendi socket'inde (Windows'ta pipe'ında) dinler.
 Proxy'ye yazılan çerçeve HTTP ile karşı relay'e gider; karşı relay onu hedef oturumun socket'ine
 native protokolle teslim eder. Teslimatta `from` alanı, gönderenin karşı taraftaki proxy'sine yeniden
 yazılır; cevap bu sayede aynı yoldan döner. Aynı yoldan alıcının makbuzları da döner: mesaj alıcıda
@@ -51,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootst
   | bash -s -- --secret <ANAHTAR> --peer 192.168.1.10 --label macB --autostart
 ```
 
-`--autostart` relay'i oturum açılışında otomatik başlayacak şekilde kaydeder (macOS); istemiyorsan bayrağı atla,
+`--autostart` relay'i oturum açılışında otomatik başlayacak şekilde kaydeder (macOS, Linux, Windows); istemiyorsan bayrağı atla,
 relay yine arka planda başlar ama yeniden başlatmada `peerlink up -d` gerekir.
 Kurulum bittiğinde relay arka planda çalışır ve `peerlink doctor` çıktısı görünür; her iki makinede de
 "HAZIR" diyorsa iş tamam. Komut tekrar çalıştırılabilir: var olan kurulumu günceller, PATH'i onarır, config'i
@@ -65,18 +77,41 @@ sarmalayıcı yazar. Python 3.9+ ve git yeter.
 `peerlink up -d` relay'i arka planda başlatır (log `~/.peerlink.log`); `peerlink down` durdurur,
 `peerlink restart` config değişince yeniden başlatır. Birkaç saniye sonra `peerlink who` eşi `UP` göstermeli.
 
-### Otomatik başlatma (macOS)
+### Windows
 
-```bash
-peerlink autostart on        # ya da kurulum satırına --autostart ekle
+PowerShell'de (yönetici izni gerekmez; Python 3.9+ ve git yeter):
+
+```powershell
+irm https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.ps1 -OutFile $env:TEMP\pl.ps1
+& $env:TEMP\pl.ps1 -Secret <ANAHTAR> -Peer 192.168.1.10 -Label winA -Autostart
 ```
 
-Relay bir launchd kullanıcı servisi olur (`~/Library/LaunchAgents/com.peerlink.plist`): oturum açılışında
-başlar, çökerse yeniden başlatılır, `sudo` gerekmez. `up`/`down`/`restart` servisi tanır: `down` servisi
-çıkarır (autostart açık kalır), `restart` servisi yeniden başlatır, `autostart off` servisi kaldırır,
-`autostart status` durumu gösterir. Repo `~/Documents`, `~/Desktop` ya da `~/Downloads` altındaysa launchd
-oradan okuyamaz (macOS gizlilik koruması); `autostart on` bu durumda `~/.peerlink` altına bir çalışma kopyası
-klonlar ve servisi oradan çalıştırır. Linux'ta henüz desteklenmiyor (`systemd --user` planlı).
+`install.ps1` `~\.local\bin\peerlink.cmd` komutunu (kullanıcı PATH'ine eklenir), `~\.claude\skills\peerlink` junction'ını
+ve `~\.config\peerlink\config.json`'ı (yalnızca bu kullanıcıya açık) kurar. Diğer makinelerin relay'e ulaşması için
+Windows güvenlik duvarında gelen TCP 7437'ye izin ver (`peerlink doctor` hazır komutu yazar; Özel ağ profili önerilir):
+
+```powershell
+New-NetFirewallRule -DisplayName peerlink -Direction Inbound -Protocol TCP -LocalPort 7437 -Action Allow -Profile Private
+```
+
+### Otomatik başlatma
+
+```bash
+peerlink autostart on        # ya da kurulum satırına --autostart / -Autostart ekle
+```
+
+- **macOS:** launchd kullanıcı servisi (`~/Library/LaunchAgents/com.peerlink.plist`): oturum açılışında başlar,
+  çökerse yeniden başlatılır, `sudo` gerekmez. Repo `~/Documents`, `~/Desktop` ya da `~/Downloads` altındaysa launchd
+  oradan okuyamaz (macOS gizlilik koruması); `autostart on` bu durumda `~/.peerlink` altına bir çalışma kopyası
+  klonlar ve servisi oradan çalıştırır.
+- **Linux:** `systemd --user` servisi (`~/.config/systemd/user/peerlink.service`, `Restart=always`). Oturum açmadan
+  da başlaması için bir kez `loginctl enable-linger $USER` gerekir.
+- **Windows:** Başlangıç klasörüne gizli çalışan bir `peerlink.vbs`. `schtasks /SC ONLOGON` yönetici izni
+  istediği için kullanılmaz. Süreci denetlemez: relay çökerse bir sonraki oturum açılışına dek yeniden başlamaz.
+
+`up`/`down`/`restart` servisi tanır: `down` servisi çıkarır (autostart açık kalır), `restart` servisi yeniden
+başlatır, `autostart off` servisi kaldırır, `autostart status` durumu gösterir. `down` relay'i her platformda
+yerel `POST /shutdown` ile zarif durdurur (Windows'ta sinyal yoktur), olmazsa süreci sonlandırır.
 
 ### Güncelleme
 
@@ -101,7 +136,8 @@ git clone https://github.com/mehmetraufoguz/peerlink.git && cd peerlink
 ./install.sh --secret <ANAHTAR> --peer 192.168.1.20 --label macA   # argümansız: config'e dokunmaz
 ```
 
-Kurulum yapmadan da çalışır: `python3 -m peerlink <komut>` (repo kökünden).
+Windows'ta `.\install.ps1 -Secret <ANAHTAR> -Peer 192.168.1.20 -Label winA`. Kurulum yapmadan da çalışır:
+`python3 -m peerlink <komut>` (Windows: `python -m peerlink <komut>`, repo kökünden).
 
 ## Kullanım
 
@@ -112,7 +148,7 @@ peerlink who                                     # relay durumu, yerel oturumlar
 peerlink who --host 192.168.1.20                 # yalnızca o makinenin oturumları
 peerlink send macB/"Super Frontend" "merhaba"    # proxy'siz tek seferlik gönderim (cevap dönmez)
 peerlink doctor                                  # python, config, relay, eşler (401 / zaman aşımı / reddedildi), ölü proxy'ler
-peerlink autostart on|off|status                 # oturum açılışında otomatik başlat (macOS launchd)
+peerlink autostart on|off|status                 # oturum açılışında otomatik başlat (launchd / systemd --user / Windows Başlangıç)
 peerlink update                                  # repoyu güncelle, kurulumu yenile, relay'i yeniden başlat
 peerlink peer add Ayse-MacBook.local             # eş ekle / rm / ls  (relay çalışıyorsa kendiliğinden yeniden başlar)
 peerlink label rauf                              # etiketi göster/değiştir
@@ -182,7 +218,11 @@ spesifikasyonuna uyar (`skills/<ad>/SKILL.md`, `name` klasör adıyla aynı).
   `scripts/probe_listener.py` ile yeniden doğrulanır.
 - Eş keşfi statik (`peers` listesi). mDNS yok.
 - `notify_when_idle` gibi makine-içi özellikler proxy üzerinden çalışmaz.
-- macOS'ta geliştirildi; Linux için `pidDomain` ve socket dizini (`/run/user/<uid>/cc-socks`) kontrol edilmeli.
+- macOS'ta geliştirildi ve gerçek iki Mac arasında doğrulandı. Windows (Claude Code 2.1.325, Desktop) bu makinede
+  gerçek bir oturumla doğrulandı (named pipe, teslimat ve cevap yolu); makineler arası Mac↔Windows ve Linux
+  (`systemd --user`, socket dizini `/run/user/<uid>/cc-socks`) henüz canlı denenmedi.
+- Windows'ta alıcı Claude'un makbuz/cevap pid doğrulamasının (macOS `LOCAL_PEERPID` karşılığı) gerçek Claude'da
+  nasıl çalıştığı gözlenmedi; proxy yine de teslimatı `from` pipe'ını dinleyen süreçten yapar.
 
 ## Test
 
