@@ -20,6 +20,7 @@ Komutlar:
   peerlink autostart on|off|status   oturum açılışında otomatik başlat (macOS launchd, Linux systemd --user,
                    Windows Başlangıç klasörü)
   peerlink update  git pull + kurulumu yenile + relay'i yeniden başlat
+  peerlink setup   etkileşimli eşleştirme: etiket, gizli anahtar, karşı makinenin IP'si; relay'i başlatır
   peerlink peer add|rm|ls  eş makineler;  peerlink label [ad];  peerlink secret [--generate];  peerlink config
                    (config değişince relay çalışıyorsa kendiliğinden yeniden başlar)
   peerlink who     kim var: relay durumu, yerel oturumlar, proxy'ler, eşlerdeki oturumlar  [--host HOST]
@@ -938,14 +939,12 @@ def cmd_doctor(a, cfg):
     peers = peer_list(a, cfg)
     label = resolve(a, cfg, "label", HOSTNAME)
     if not os.path.exists(CONFIG_PATH):
-        fail(f"config yok: {CONFIG_PATH}",
-             (".\\install.ps1 -Secret <S> -Peer <IP> -Label <ad>" if IS_WIN else "install.sh --secret <S> --peer <IP> --label <ad>")
-             + "   (kullanıcı kendisi çalıştırsın; anahtar sohbete yazılmasın)")
+        fail(f"config yok: {CONFIG_PATH}", "peerlink setup   (kullanıcı kendisi çalıştırsın; anahtar sohbete yazılmasın)")
     else:
         ok(f"config: {CONFIG_PATH}")
-        if not secret: fail("config'te secret yok")
-        elif secret.startswith("DEGISTIR"): fail("config'teki secret örnek değer", "gerçek anahtar: openssl rand -hex 24  (iki makinede aynı)")
-        if not peers: fail("config'te peers boş", "en az bir eş IP'si gerekli: --peer 192.168.1.20")
+        if not secret: fail("config'te secret yok", "peerlink setup")
+        elif secret.startswith("DEGISTIR"): fail("config'teki secret örnek değer", "peerlink setup")
+        if not peers: fail("config'te peers boş", "peerlink peer add <karşı makinenin IP'si>   (ya da: peerlink setup)")
         if label == HOSTNAME and not cfg.get("label"): warn(f"label verilmedi, hostname kullanılacak: {HOSTNAME}")
 
     if IS_WIN:
@@ -1084,6 +1083,81 @@ def cmd_secret(a, cfg):
     cfg["secret"] = val; save_config(cfg, a.config)
     print(f"secret kaydedildi ({len(val)} karakter) -> {a.config or CONFIG_PATH}")
     restart_if_running(a, cfg, "anahtar değişti")
+
+
+def _ask(prompt, default=""):
+    s = input(f"{prompt}" + (f" [{default}]" if default else "") + ": ").strip()
+    return s or default
+
+
+def _yes(prompt, default=True):
+    s = input(f"{prompt} [{'E/h' if default else 'e/H'}]: ").strip().lower()
+    return default if not s else s in ("e", "evet", "y", "yes")
+
+
+def cmd_setup(a, cfg):
+    try:
+        _setup(a, cfg)
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("\niptal edildi (girdi alınamadı). Terminalde çalıştır: peerlink setup")
+
+
+def _setup(a, cfg):
+    """Etkileşimli eşleştirme: etiket, gizli anahtar ve karşı makinelerin IP'sini sorar, config'i yazar, relay'i
+    (isteğe bağlı oturum açılışında otomatik) başlatır ve doctor çalıştırır. Bayraklarla (--label/--secret/--peer)
+    sorular atlanır; kurulum betiği (install.sh / install.ps1) bu komutu çalıştırmaz, kullanıcı ayrıca çalıştırır."""
+    import getpass
+    interactive = sys.stdin is not None and sys.stdin.isatty()
+    print("peerlink eşleştirme: bu makineyi diğer makinelerle bağlar (config: %s)\n" % (a.config or CONFIG_PATH))
+
+    # 1) etiket
+    label = a.label
+    if not label:
+        default = cfg.get("label") or HOSTNAME
+        label = _ask("1/3  Bu makinenin adı (diğer makinelerde 'ad/oturum' olarak görünür)", default) if interactive else default
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", label):
+        sys.exit("etiket: harf/rakamla başlasın, en çok 32 karakter, yalnızca harf rakam . _ -")
+
+    # 2) gizli anahtar
+    have = cfg.get("secret") if cfg.get("secret") and not str(cfg["secret"]).startswith("DEGISTIR") else None
+    if a.secret:
+        secret = a.secret
+    elif have and (not interactive or _yes("2/3  Kayıtlı gizli anahtar korunsun mu?", True)):
+        secret = have; print("     mevcut gizli anahtar korundu")
+    elif interactive:
+        print("2/3  Gizli anahtar: tüm makinelerde AYNI olmalı. İlk makinede boş bırak, yeni üretilir; diğerlerinde ilkindekini gir.")
+        secret = getpass.getpass("     anahtar (yazarken görünmez): ").strip()
+        if not secret:
+            secret = secrets.token_hex(24)
+            print(f"     yeni anahtar üretildi; diğer makinelerde bunu gir: {secret}")
+    else:
+        sys.exit("gizli anahtar yok: terminalde çalıştır ya da --secret ver")
+    if len(secret) < 16: sys.exit("anahtar en az 16 karakter olsun")
+
+    # 3) eşler
+    peers = list(a.peer)
+    if not peers:
+        current = list(cfg.get("peers", []))
+        if interactive:
+            raw = _ask("3/3  Bağlanılacak makinenin IP'si (birden fazlaysa virgülle ayır)", ", ".join(current))
+            peers = [x for x in re.split(r"[,\s;]+", raw) if x]
+        else:
+            peers = current
+    if not peers: print("     uyarı: hiç eş girilmedi; sonradan eklemek için: peerlink peer add <IP>")
+
+    cfg = {**cfg, "label": label, "secret": secret, "peers": peers}
+    cfg.setdefault("port", DEFAULT_PORT); cfg.setdefault("bind", "0.0.0.0"); cfg.setdefault("advertise", None); cfg.setdefault("interval", 5)
+    save_config(cfg, a.config)
+    print(f"\nkaydedildi: label={label}, peers={peers or '(yok)'}, secret=({len(secret)} karakter)")
+    if a.no_start: return
+
+    # 4) başlat
+    print("\nrelay başlatılıyor...")
+    a.daemon = True; cmd_restart(a, cfg)
+    if SERVICE and not autostart_enabled() and (a.autostart or (interactive and _yes("\nOturum açılışında otomatik başlasın mı?", True))):
+        a.action = "on"; cmd_autostart(a, cfg)
+    print()
+    cmd_doctor(a, cfg)
 
 
 def cmd_config(a, cfg):
@@ -1385,10 +1459,10 @@ def cmd_update(a, cfg):
     if IS_WIN:
         installer = os.path.join(REPO_DIR, "install.ps1")
         args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installer]
-        args += (["-NoStart"] if skip_start else []) + (["-Autostart"] if autostart_enabled() else [])
+        args += ["-NoStart"] if skip_start else []
     else:
         installer = os.path.join(REPO_DIR, "install.sh")
-        args = ["bash", installer] + (["--no-start"] if skip_start else []) + (["--autostart"] if autostart_enabled() else [])
+        args = ["bash", installer] + (["--no-start"] if skip_start else [])
     if os.path.exists(installer): subprocess.run(args)
     else: print(f"{os.path.basename(installer)} yok; yalnızca repo güncellendi")
 
@@ -1511,6 +1585,9 @@ def main(argv=None):
     lb = sub.add_parser("label", help="bu makinenin etiketini göster/değiştir"); common(lb); lb.add_argument("name", nargs="?")
     se = sub.add_parser("secret", help="gizli anahtarı gizli sorarak kaydet (ya da --generate ile üret)"); common(se)
     se.add_argument("--generate", action="store_true")
+    st = common(sub.add_parser("setup", help="etkileşimli eşleştirme: etiket, gizli anahtar, karşı makinenin IP'si sorulur; relay başlar"))
+    st.add_argument("--label"); st.add_argument("--autostart", action="store_true", help="oturum açılışında otomatik başlat (sormadan)")
+    st.add_argument("--no-start", action="store_true", help="yalnızca config'i yaz, relay'i başlatma")
     sub.add_parser("config", help="config'i göster (anahtar maskeli)")
     sub.add_parser("clean", help="ölü proxy kayıtlarını sil")
     au = common(sub.add_parser("autostart", help="oturum açılışında otomatik başlat (macOS launchd, Linux systemd --user, Windows Başlangıç klasörü): on | off | status"))
@@ -1528,7 +1605,7 @@ def main(argv=None):
     cfg = load_config(a.config)
     {"up": cmd_up, "down": cmd_down, "restart": cmd_restart, "who": cmd_who, "send": cmd_send, "clean": cmd_clean,
      "doctor": cmd_doctor, "autostart": cmd_autostart, "update": cmd_update, "peer": cmd_peer, "label": cmd_label,
-     "secret": cmd_secret, "config": cmd_config, "proxy": lambda a, c: cmd_proxy(a)}[a.cmd](a, cfg)
+     "secret": cmd_secret, "config": cmd_config, "setup": cmd_setup, "proxy": lambda a, c: cmd_proxy(a)}[a.cmd](a, cfg)
 
 
 if __name__ == "__main__":
