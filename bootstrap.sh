@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Tek komutla kurulum: klonla (veya güncelle) + install.sh.
+# Tek komutla kurulum (macOS, Linux): repoyu ~/.peerlink altına indirir (varsa günceller) ve install.sh'i çalıştırır.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh \
-#     | bash -s -- --secret S --peer 192.168.1.20 --label macB
 #
-# Hedef klasör: $PEERLINK_DIR (varsayılan ~/.peerlink). Tüm argümanlar install.sh'e aktarılır.
+# Sonrası: `peerlink setup` (makineleri birbirine bağlar). Hedef klasör: $PEERLINK_DIR (varsayılan ~/.peerlink).
 set -euo pipefail
 REPO="${PEERLINK_REPO:-https://github.com/mehmetraufoguz/peerlink.git}"
 DIR="${PEERLINK_DIR:-$HOME/.peerlink}"

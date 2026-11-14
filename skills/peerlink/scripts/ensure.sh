@@ -1,50 +1,39 @@
 #!/usr/bin/env bash
-# peerlink kurulu mu? Değilse kur; kuruluysa doktoru çalıştır.
+# peerlink kurulu mu? Değilse kur (komut + skill); kuruluysa `peerlink doctor` çalıştır.
 #
-#   ensure.sh --check                         # yalnızca durum: exit 0 kurulu+hazır, 2 kurulu ama sorunlu, 3 kurulu değil
-#   ensure.sh                                 # kurulu değilse CLI + skill kur (config'e dokunmaz), sonra doctor
-#   ensure.sh --secret S --peer IP --label L  # kurulu değilse kur ve config'i yaz; kuruluysa sadece config'i yaz
+#   ensure.sh --check   # yalnızca durum: çıkış 0 = kurulu ve hazır, 2 = kurulu ama sorunlu, 3 = kurulu değil
+#   ensure.sh           # kurulu değilse kur, sonra doctor
 #
-# Skill tek başına (npx skills add ile) kurulmuş olabilir; kod yoksa bootstrap.sh ile ~/.peerlink altına klonlar.
+# Makineleri bağlamak (`peerlink setup`) etkileşimlidir ve anahtar sorar; bu betik onu çalıştırmaz, kullanıcı çalıştırır.
+# Skill tek başına (npx skills add ile) kurulmuş olabilir; kod yoksa bootstrap.sh ile ~/.peerlink altına indirilir.
+# (Windows'ta kurulum PowerShell'dedir: README "Kurulum" bölümü.)
 set -uo pipefail
 BOOTSTRAP="${PEERLINK_BOOTSTRAP:-https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh}"
 DIR="${PEERLINK_DIR:-$HOME/.peerlink}"
+CHECK=0; [ "${1:-}" = "--check" ] && CHECK=1
 
-CHECK=0; ARGS=()
-for x in "$@"; do [ "$x" = "--check" ] && CHECK=1 || ARGS+=("$x"); done
+PY="$(command -v python3 || command -v python || true)"
 
 find_cli() {
   if command -v peerlink >/dev/null 2>&1; then echo "peerlink"; return; fi
   if [ -x "$HOME/.local/bin/peerlink" ]; then echo "$HOME/.local/bin/peerlink"; return; fi
   for d in "$DIR" "$HOME/Documents/GitHub/peerlink"; do
-    [ -f "$d/peerlink/relay.py" ] && { echo "python3 $d/peerlink/relay.py"; return; }
+    [ -f "$d/peerlink/relay.py" ] && [ -n "$PY" ] && { echo "$PY $d/peerlink/relay.py"; return; }
   done
   return 1
-}
-repo_dir() {  # CLI'nin ait olduğu repo klasörü (install.sh için)
-  local c="$1"
-  case "$c" in
-    python3\ *) dirname "$(dirname "${c#python3 }")" ;;
-    *) local t; t="$(command -v "$c" 2>/dev/null || echo "$c")"
-       grep -o '"/[^"]*/peerlink/relay.py"' "$t" 2>/dev/null | head -1 | sed 's/^"//; s|/peerlink/relay.py"$||' || true ;;
-  esac
 }
 
 CLI="$(find_cli)" || CLI=""
 if [ -z "$CLI" ]; then
-  echo "peerlink: KURULU DEĞİL (komut yok, $DIR yok)"
+  echo "peerlink: KURULU DEĞİL"
   [ $CHECK -eq 1 ] && exit 3
-  command -v git >/dev/null && command -v python3 >/dev/null && command -v curl >/dev/null \
-    || { echo "git, python3 (3.9+) ve curl gerekli" >&2; exit 1; }
+  command -v git >/dev/null && command -v curl >/dev/null && [ -n "$PY" ] \
+    || { echo "git, curl ve python 3.9+ gerekli" >&2; exit 1; }
   echo "kuruluyor: $BOOTSTRAP -> $DIR"
-  curl -fsSL "$BOOTSTRAP" | bash -s -- "${ARGS[@]}" || exit 1
+  curl -fsSL "$BOOTSTRAP" | bash || exit 1
   CLI="$(find_cli)" || { echo "kurulum sonrası komut bulunamadı" >&2; exit 1; }
 else
   echo "peerlink: kurulu ($CLI)"
-  if [ ${#ARGS[@]} -gt 0 ] && [ $CHECK -eq 0 ]; then
-    R="$(repo_dir "$CLI")"
-    [ -n "$R" ] && [ -x "$R/install.sh" ] && bash "$R/install.sh" "${ARGS[@]}" || echo "install.sh bulunamadı; config'i elle yaz: ~/.config/peerlink/config.json" >&2
-  fi
 fi
 
 $CLI doctor; rc=$?
