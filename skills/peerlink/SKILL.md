@@ -60,7 +60,8 @@ Relay bu makinede çalışmıyorsa tek seferlik gönderim (cevap dönmez):
 | `doctor`: relay DOWN | relay başlamamış | `peerlink up -d`; kalıcı için `peerlink autostart on` |
 | `doctor`: autostart kapalı | relay yeniden başlatmada ölür | `peerlink autostart on` (macOS launchd, Linux systemd --user, Windows Başlangıç klasörü; Windows'ta çökünce yeniden başlamaz) |
 | yeni sürüm / "güncelle" | eski kod çalışıyor | `peerlink update` |
-| eşin IP'si değişti | DHCP yeni adres verdi | `peerlink peer rm <eski-ip>` + `peerlink peer add <yeni-ip>` |
+| eşin IP'si değişti | DHCP yeni adres verdi | genelde yapılacak şey yok: relay eşin kendi isteğinden yeni IP'yi öğrenir ve `peerlink who` UP gösterir. Bir dakika sonra hâlâ DOWN ise `peerlink peer rm <eski-ip>` + `peerlink peer add <yeni-ip>` (ya da `.local` adı kullan) |
+| Wi-Fi değişti / makine uzun süre kapalıydı / uykudan döndü | ağ ve IP değişti | `restart` gerekmez, relay kendiliğinden toparlanır (en çok ~15 sn). `peerlink who` eşlerin UP/DOWN durumunu ve süresini gösterir; DOWN sürüyorsa nedeni orada yazar |
 | yeni makine eklenecek | eş listesi eksik | yeni makinede kur + `peerlink setup`; mevcut makinelerde `peerlink peer add <yeni-ip>` |
 | etiket ya da anahtar değişecek | | `peerlink label <ad>`; `peerlink secret` (gizli sorar, kullanıcı çalıştırsın); `peerlink config` ile kontrol |
 | config değişti, relay eski ayarla çalışıyor | | `peer add/rm`, `label`, `secret` relay'i kendiliğinden yeniden başlatır; elle düzenlendiyse `peerlink restart` |

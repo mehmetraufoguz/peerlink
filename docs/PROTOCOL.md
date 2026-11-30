@@ -99,6 +99,14 @@ satırını (proxy'nin auth satırıyla) proxy'nin uç noktasına yazar. Proxy �
 makbuz ulaşmayabilir). Proxy her bağlantıyı ayrı iş parçacığında işler: kendi HTTP isteğini beklerken `peerlink_deliver`'a da
 bakabilmelidir, yoksa relay zaman aşımına uğrar ve aynı çerçeve iki kez teslim edilir.
 
+## Relay HTTP uçları (peerlink'e özgü)
+
+Hepsi `X-Peerlink-Secret` ister (`/health` hariç). `GET /sessions`, `POST /deliver`, `POST /control`, `POST /shutdown`
+(yalnızca loopback) ve `GET /status` (relay'in kendi izleme durumu: yerel adres, ağ, eşlerin UP/DOWN süresi, bekçi sayaçları;
+`peerlink who` ve `doctor` bunu gösterir). Relay ve proxy'ler isteklere `X-Peerlink-Label: <etiket>` başlığını ekler; alıcı
+relay, o etikette bir eşi biliyorsa isteğin geldiği IP'yi o eşin olası adresi olarak hatırlar (eşin IP'si değiştiyse ona yine
+ulaşılsın diye). Başlık yoksa ya da etiket bilinmiyorsa hiçbir şey öğrenilmez.
+
 ## Gözlenen ama taşınmayan eylemler
 
 - `notify_when_idle` (isteyen → izlenen) ve `peer_idle_notice` (izlenen → isteyen): "bu oturum boşa düşünce bir kez haber

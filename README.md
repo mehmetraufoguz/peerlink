@@ -105,6 +105,24 @@ Yeni bir makine eklemek için yeni makinede kur ve `peerlink setup` çalıştır
 (oturum açmadan başlaması için bir kez `loginctl enable-linger $USER`), Windows'ta Başlangıç klasörü kullanılır.
 macOS ve Linux relay'i çökerse yeniden başlatır; Windows'ta bir sonraki oturum açılışını bekler.
 
+### Kendi kendini onarma
+
+Uzun süre kapalı kalan ya da Wi-Fi değiştiren bir makinede `peerlink restart` gerekmez; relay kendi durumunu izler ve
+düzeltir:
+
+| Durum | Relay ne yapar |
+|---|---|
+| Relay ağ gelmeden başladı ya da Wi-Fi değişti (bu makinenin IP'si değişti) | IP'yi her turda yeniden bulur; değişince proxy'leri yeni adresle yeniden kurar. Ağ yokken bekler, gelince devam eder. Config'te elle `advertise` verdiysen o sabit kalır |
+| Eş makineye ulaşılamıyor (kapalı, başka ağda, `.local` adı çözülmüyor) | Her turda yeniden dener, aralığı kısa tutar (en çok ~15 sn). Önceden çözülen IP'yi ve eşin kendi isteğinden öğrendiği IP'yi de dener; eşin IP'si DHCP ile değişse bile bu makineye bir kez istek atması yeter. Çalışan adres değişince proxy'leri taşır |
+| Makine uykudan döndü | Uyanışı algılar, beklemeden eşleri yoklar |
+| Proxy süreci yaşıyor ama kaydı/socket'i silinmiş ya da yanıt vermiyor | Proxy'yi yeniden doğurur |
+| İzleme döngüsü hata verdi ya da takıldı | Döngü hatada ölmez; takılırsa bekçi yenisini başlatır |
+
+Durumu görmek için `peerlink who` (adres, ağ, eşlerin UP/DOWN süresi) ya da `peerlink doctor`. Olanlar `~/.peerlink.log`'a
+yazılır; eş erişilemezse yalnızca bir kez, sonra en çok 10 dakikada bir. Hatırlanan eş IP'leri `~/.config/peerlink/state.json`
+içindedir (elle düzenlenmez, silinebilir). Bunlar config'i değiştirmez; yalnızca `peers` listesini ya da `advertise`'ı
+elle değiştirdiysen `peerlink restart` gerekir.
+
 ### Güncelleme
 
 ```
@@ -123,7 +141,7 @@ peerlink update
 | `eş ... bağlantı reddedildi` | Makine açık ama orada relay çalışmıyor (`peerlink up -d`) |
 | `eş etiketi seninle aynı` | İki makine aynı adı seçmiş; birinde `peerlink label <yeni ad>` |
 | Mesaj gidiyor, cevap dönmüyor | Karşı makine bu makineye ulaşamıyor: Windows güvenlik duvarı ya da yanlış ağ kartı. Çok ağ kartı olan Windows'ta config'e `"advertise": "<bu makinenin IP'si>"` ekle ve `peerlink restart` |
-| Uzak oturumlar `ListAgents`'ta yok | 5 saniye bekle; olmazsa `peerlink who` ve `peerlink doctor` |
+| Uzak oturumlar `ListAgents`'ta yok | 5 saniye bekle; olmazsa `peerlink who` ve `peerlink doctor`. Eş DOWN görünüyorsa relay kendiliğinden yeniden dener, `restart` gerekmez |
 
 Log dosyası: `~/.peerlink.log`.
 

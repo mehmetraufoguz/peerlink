@@ -34,13 +34,17 @@ Yapılandırma: ~/.config/peerlink/config.json
    "bind": "0.0.0.0", "advertise": null, "interval": 5}
 CLI argümanları dosyayı, PEERLINK_SECRET ortam değişkeni secret alanını geçersiz kılar.
 
+Kendi kendini onarma (restart gerekmesin diye; ayrıntı Relay sınıfının docstring'inde): yerel IP değişimini (Wi-Fi, geç gelen
+ağ) izler, eşe ulaşılamazsa hatırlanan/öğrenilen IP'leri dener (~/.config/peerlink/state.json), uykudan dönüşü algılar,
+bozuk proxy'leri yeniden doğurur, takılan izleme döngüsünü bekçiyle yeniler. Durum: `peerlink who` / `doctor` / GET /status.
+
 Güvenlik: paylaşılan gizli anahtar (X-Peerlink-Secret başlığı). HTTP düz metin — yalnızca
 güvendiğin LAN'da kullan; istersen önüne bir TLS reverse proxy koy.
 """
 import argparse, glob, hashlib, http.client, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -54,7 +58,10 @@ PROXY_DELIVER = "peerlink_deliver"  # relay -> proxy iç çerçevesi: "bu çerç
 RECEIPT_ACTION = "peer_message_status"
 RECEIPT_STATUSES = {"held", "denied", "expired", "delivered", "refused", "dropped"}
 SECRET_HEADER = "X-Peerlink-Secret"
+LABEL_HEADER = "X-Peerlink-Label"  # isteği atan relay/proxy kendi etiketini bildirir; alıcı onun IP'sini öğrenir
+IPV4_RE = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 CONFIG_PATH = os.path.expanduser("~/.config/peerlink/config.json")
+STATE_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "state.json")  # hatırlanan eş IP'leri (config'ten ayrı, elle düzenlenmez)
 PID_PATH = os.path.expanduser("~/.config/peerlink/relay.pid")
 LOG_PATH = os.path.expanduser("~/.peerlink.log")
 LAUNCHD_LABEL = "com.peerlink"
@@ -91,7 +98,7 @@ def private_file(path):
 # relay.py tek dosya kalmalı (proxy alt süreci bu dosyayı doğrudan çalıştırır, bkz. CLAUDE.md): işletim sistemine bağlı
 # her şey bu bölümde toplanır. Geri kalan kod yalnızca şu arayüzleri kullanır:
 #   IPC       ipc_endpoint(pid), ipc_listen(path) -> Listener.accept() -> Conn, ipc_connect(path, timeout) -> Conn,
-#             peer_pid(conn)       Conn: sendall / recv / settimeout / close
+#             peer_pid(conn), ipc_alive(path)       Conn: sendall / recv / settimeout / close
 #   Süreç     pid_alive, proc_start, pid_domain, kill_pid, find_relay_pids, detached_popen_kwargs, child_popen_kwargs
 #   Servis    SERVICE (Launchd | Systemd | WindowsStartup | None): installed / supervised / active / install / start / stop / remove
 # Taşıma: macOS/Linux'ta Unix socket; Windows'ta Claude Code `\\.\pipe\LOCAL\cc-msg-<hex>` named pipe kullanır.
@@ -241,6 +248,9 @@ if IS_WIN:
 
     def peer_pid(conn): return conn.peer_pid()
 
+    def ipc_alive(path) -> bool:
+        return True  # pipe'ın dosyası yok; bağlanarak yoklamak dinleyicinin pipe örneğini tüketirdi, o yüzden yoklanmaz
+
     def pid_alive(pid: int) -> bool:
         # os.kill(pid, 0) Windows'ta süreci SONLANDIRIR (TerminateProcess); bu yüzden OpenProcess kullan.
         h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -316,6 +326,11 @@ else:
         try: s.connect(path)
         except BaseException: s.close(); raise
         return s
+
+    def ipc_alive(path) -> bool:
+        """Dinleyici hâlâ kabul ediyor mu: socket dosyası silinmemiş (örn. /tmp temizliği) ve bağlanılabiliyor."""
+        try: ipc_connect(path, 2).close(); return True
+        except OSError: return False
 
     def peer_pid(conn):
         """Bağlı Unix socket'in öbür ucundaki sürecin pid'i (macOS LOCAL_PEERPID, Linux SO_PEERCRED); alınamazsa None."""
@@ -506,10 +521,13 @@ def find_session(sessions, needle: str):
 
 
 # ---------------------------------------------------------------- HTTP client
-def http_json(host, port, secret, method, path, body=None, timeout=5):
+def http_json(host, port, secret, method, path, body=None, timeout=5, ident=None):
+    """ident: bu makinenin etiketi; karşı relay isteğin geldiği IP'yi bu etiketle eşleyip hatırlar (bkz. Relay.learn)."""
     c = http.client.HTTPConnection(host, port, timeout=timeout)
     data = json.dumps(body).encode() if body is not None else None
-    c.request(method, path, body=data, headers={SECRET_HEADER: secret, "Content-Type": "application/json"})
+    headers = {SECRET_HEADER: secret, "Content-Type": "application/json"}
+    if ident and ident.isascii(): headers[LABEL_HEADER] = ident  # başlıklar latin-1; ASCII dışı etiket gönderilmez
+    c.request(method, path, body=data, headers=headers)
     r = c.getresponse(); raw = r.read()
     if r.status >= 300: raise RuntimeError(f"{host}:{port}{path} -> {r.status} {raw[:200]!r}")
     return json.loads(raw or b"{}")
@@ -518,6 +536,26 @@ def http_json(host, port, secret, method, path, body=None, timeout=5):
 def split_host(h, default_port):
     host, _, port = h.partition(":")
     return host, int(port or default_port)
+
+
+def detect_local_ip(toward=None):
+    """Bu makinenin şu an `toward` adresine (yoksa varsayılan rotaya) çıkış yaptığı IPv4 adresi; ağ yoksa None.
+    UDP connect paket yollamaz, yalnızca işletim sisteminden rota seçtirir; ağ değişince sonuç da değişir."""
+    for dest in ([toward] if toward and IPV4_RE.fullmatch(toward) else []) + ["10.255.255.255"]:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((dest, 1)); ip = s.getsockname()[0]
+        except OSError:
+            continue
+        if not ip.startswith("127.") and ip != "0.0.0.0": return ip
+    return None
+
+
+def fmt_dur(sec):
+    sec = int(sec)
+    if sec < 90: return f"{sec} sn"
+    if sec < 5400: return f"{sec // 60} dk"
+    return f"{sec // 3600} sa {sec % 3600 // 60} dk"
 
 
 # ---------------------------------------------------------------- proxy (fake peer) process
@@ -602,7 +640,7 @@ def cmd_proxy(a):
         misses = 0
         while True:
             try:
-                st = http_json(a.remote_host, a.remote_port, a.secret, "GET", "/sessions")
+                st = http_json(a.remote_host, a.remote_port, a.secret, "GET", "/sessions", ident=a.label)
                 me = next((s for s in st["sessions"] if s["pid"] == a.remote_pid), None)
                 if me is None: log("remote session gone, exiting"); bye()
                 peer.set_status(me.get("status") or "idle"); misses = 0
@@ -625,7 +663,7 @@ def cmd_proxy(a):
         m = re.search(r'from="uds:([^"]+)"', content)
         body = {"to_pid": a.remote_pid, "content": content, "msg_id": frame.get("msg_id"),
                 "origin": origin_of(m.group(1) if m else frame.get("from", "").removeprefix("uds:"))}
-        r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/deliver", body, timeout=15)
+        r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/deliver", body, timeout=15, ident=a.label)
         log(f"forwarded {str(frame.get('msg_id', '?'))[:8]} from '{body['origin']['name']}' -> remote pid {a.remote_pid}: {r}")
 
     def forward_receipt(frame):
@@ -635,7 +673,7 @@ def cmd_proxy(a):
         if f is None:
             log(f"control çerçevesi yok sayıldı: action={frame.get('action')!r} status={frame.get('status')!r}"); return
         body = {"to_pid": a.remote_pid, "frame": f, "origin": origin_of(str(frame.get("from", "")).removeprefix("uds:"))}
-        r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/control", body, timeout=15)
+        r = http_json(a.remote_host, a.remote_port, a.secret, "POST", "/control", body, timeout=15, ident=a.label)
         log(f"receipt {f['status']} for {f.get('orig_msg_id', '?')[:8]} from '{body['origin']['name']}' -> remote pid {a.remote_pid}: {r}")
 
     def deliver_for_relay(req, conn):
@@ -664,16 +702,110 @@ def cmd_proxy(a):
 
 
 # ---------------------------------------------------------------- relay
+class PeerState:
+    """Config'teki bir eşin izlenen durumu. Bağlanma sırası: son çalışan adres (yapışkan), config'teki yazım (ad/IP),
+    hatırlanan ve eşin kendi isteğinden öğrenilen IP'ler. Böylece mDNS adı çözülemese ya da eşin IP'si değişse de
+    eşe bir yoldan ulaşılır."""
+    MAX_IPS = 3
+
+    def __init__(self, entry, default_port):
+        self.entry = entry
+        self.host, self.port = split_host(entry, default_port)
+        self.label = None      # eşin etiketi (ilk başarılı yanıttan ya da state dosyasından)
+        self.addr = None       # şu an çalışan host; yalnızca o çalışmayı bırakınca başkasına geçilir
+        self.ips = []          # bilinen IPv4'ler, en yeni önde
+        self.up = None         # None: henüz denenmedi
+        self.since = time.time()
+        self.fails = 0
+        self.err = ""
+        self.next_try = 0.0
+        self.last_note = 0.0
+        self.ip_checked = 0.0
+
+    def remember_ip(self, ip):
+        if not ip or not IPV4_RE.fullmatch(ip) or self.ips[:1] == [ip]: return False
+        self.ips = ([ip] + [x for x in self.ips if x != ip])[:self.MAX_IPS]
+        return True
+
+    def candidates(self, extra=()):
+        out = []
+        for h in (self.addr, self.host, *self.ips, *extra):
+            if h and h not in out: out.append(h)
+        return out
+
+
 class Relay:
+    """Relay, kendi kendini izler ve onarır (`peerlink restart` gerektiren durumlar kendiliğinden düzelsin diye):
+      - yerel IP değişince (Wi-Fi değişti, ağ geç geldi) advertise güncellenir, proxy'ler yeniden kurulur;
+      - eşe ulaşılamazsa hatırlanan/öğrenilen IP'lerle denenir; çalışan adres değişince proxy'ler taşınır;
+      - uykudan/askıdan dönüş algılanır, eşler beklemeden yeniden yoklanır;
+      - socket'i ya da kaydı silinmiş / yanıt vermeyen proxy'ler yeniden doğurulur;
+      - izleme döngüsü hata verse de ölmez, takılırsa bekçi (watchdog) yenisini başlatır."""
+    PROXY_GRACE = 10.0    # yeni proxy'nin socket'ini açması için tanınan süre (sn)
+    WATCH_EVERY = 15.0    # bekçi kaç sn'de bir bakar
+    STALL_LIMIT = None    # döngü bu kadar sn ilerlemezse takılmış sayılır (None: max(90, 20 x interval))
+
     def __init__(self, a):
         self.a = a
-        self.proxies = {}  # (host, remote_pid) -> Popen
+        self.proxies = {}       # (etiket, uzak pid) -> Popen
+        self.proxy_info = {}    # aynı anahtar -> {"t": doğum zamanı, "bad": art arda başarısız denetim}
         self.lock = threading.Lock()
+        pinned = getattr(a, "advertise_pinned", None)
+        self.pinned = bool(getattr(a, "advertise", None)) if pinned is None else pinned  # elle verilen adres izlenmez
+        self.peers = [PeerState(h, a.port) for h in a.peer]
+        self.unclaimed = {}     # etiketi henüz bilinmeyen eşlerden gelen isteklerden öğrenilen {etiket: ip}
+        self.state_path = getattr(a, "state_path", None)
+        self.saved = None
+        self.net_up = None      # None: henüz bakılmadı, True/False: yerel adres var/yok
+        self.clock = time.time  # duvar saati (uyku/askı algılamak için); testler değiştirebilir
+        self.started = time.time()
+        self.beat = time.monotonic()
+        self.gen = 0            # izleme döngüsü kuşağı: bekçi yenisini başlatınca eskisi kendiliğinden çıkar
+        self.wakes = 0
+        self.restarts = 0
+        self.load_state()
 
     @staticmethod
     def proxy_name(label, remote_name):
         return f"{label}/{remote_name}"
 
+    # ------------------------------------------------ kalıcı durum (eşlerin etiketi ve bilinen IP'leri)
+    def load_state(self):
+        if not self.state_path: return
+        try: st = read_json(self.state_path).get("peers", {})
+        except Exception: return
+        for p in self.peers:
+            s = st.get(p.entry) or {}
+            if isinstance(s.get("label"), str): p.label = s["label"]
+            for ip in reversed(s.get("ips") or []): p.remember_ip(ip)
+
+    def save_state(self):
+        if not self.state_path: return
+        snap = {"peers": {p.entry: {"label": p.label, "ips": p.ips} for p in self.peers if p.label or p.ips}}
+        if snap == self.saved: return
+        try:
+            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            write_json(self.state_path, snap, indent=2); self.saved = snap
+        except OSError as e:
+            log("state yazılamadı:", e)
+
+    def learn(self, label, ip):
+        """Gizli anahtarı bilen bir eşin istek attığı adresi öğren: eşin IP'si değiştiyse ve config'teki adres artık
+        geçersizse (DHCP, ağ değişimi) eşe bu adresten ulaşılır. Eşin kendi yoklaması çalıştığı sürece yön tek olsa da yeter."""
+        if not label or not ip or not IPV4_RE.fullmatch(ip): return
+        hit = False
+        for p in self.peers:
+            if p.label == label:
+                hit = True
+                if p.remember_ip(ip): self.save_state()
+        if not hit: self.unclaimed[label] = ip
+
+    def addr_for(self, label):
+        for p in self.peers:
+            if p.label == label and p.addr: return p.addr, p.port
+        return None
+
+    # ------------------------------------------------ proxy yaşam döngüsü
     def ensure_proxy(self, host, port, remote_pid, remote_name, label):
         # Anahtar (etiket, uzak pid): aynı eşe farklı adreslerle (IP, hostname, loopback) ulaşılsa da tek proxy.
         key = (label, remote_pid)
@@ -688,6 +820,7 @@ class Relay:
             # secret komut satırına değil ortam değişkenine (ps'te görünmesin)
             self.proxies[key] = subprocess.Popen(cmd, env={**os.environ, "PEERLINK_SECRET": self.a.secret,
                                                            "PYTHONIOENCODING": "utf-8"}, **child_popen_kwargs())
+            self.proxy_info[key] = {"t": time.time(), "bad": 0}
             log(f"spawned proxy for {label}/{remote_name} (remote pid {remote_pid})")
 
     @staticmethod
@@ -698,10 +831,22 @@ class Relay:
         except subprocess.TimeoutExpired: p.kill()
         remove_session_files(p.pid)
 
+    def drop_proxy(self, key):
+        """Kilit altında çağrılır."""
+        p = self.proxies.pop(key, None)
+        self.proxy_info.pop(key, None)
+        if p: self.stop_proxy(p)
+
     def stop_all_proxies(self):
         with self.lock:
-            for p in self.proxies.values(): self.stop_proxy(p)
-            self.proxies.clear()
+            for key in list(self.proxies): self.drop_proxy(key)
+
+    def recycle(self, why, label=None):
+        """Proxy'leri (yalnızca `label` eşinin olanları ya da hepsini) durdur; bir sonraki yoklama güncel bilgiyle yeniden doğurur."""
+        with self.lock:
+            keys = [k for k in self.proxies if label is None or k[0] == label]
+            for k in keys: self.drop_proxy(k)
+        if keys: log(f"{len(keys)} proxy yeniden kuruluyor ({why})")
 
     def proxy_sock_for(self, label, remote_pid):
         for s in local_sessions(include_proxies=True):
@@ -710,32 +855,163 @@ class Relay:
                 return s
         return None
 
-    def reconcile(self):
-        while True:
-            for host in self.a.peer:
-                h, prt = split_host(host, self.a.port)
-                try:
-                    r = http_json(h, prt, self.a.secret, "GET", "/sessions")
-                except Exception as e:
-                    log(f"peer {h}:{prt} unreachable: {e}"); continue
-                label = r.get("label", h)
-                live = set()
-                for s in r["sessions"]:
-                    live.add((label, s["pid"]))
-                    self.ensure_proxy(h, prt, s["pid"], s["name"], label)
-                with self.lock:
-                    for key, p in list(self.proxies.items()):
-                        if key[0] == label and key not in live:
-                            self.stop_proxy(p); self.proxies.pop(key, None); log(f"removed proxy {key}")
-            time.sleep(self.a.interval)
+    @staticmethod
+    def proxy_fault(pid):
+        """Proxy süreci yaşıyor ama uç noktası bozuksa nedenini döndür (kayıt/anahtar/socket silinmiş, dinleyici yanıtsız)."""
+        try: sock = read_json(f"{SESS_DIR}/{pid}.json").get("messagingSocketPath")
+        except FileNotFoundError: return "oturum kaydı silinmiş"
+        except Exception as e: return f"oturum kaydı okunamıyor ({e.__class__.__name__})"
+        if not sock: return None
+        if not os.path.exists(key_path_for(pid, sock)): return "anahtar dosyası silinmiş"
+        if not ipc_alive(sock): return "uç nokta yanıt vermiyor"
+        return None
 
-    def reply_origin(self, o):
+    def verify_proxies(self):
+        now = time.time()
+        with self.lock: items = list(self.proxies.items())
+        for key, p in items:
+            info = self.proxy_info.get(key)
+            if p.poll() is not None or not info or now - info["t"] < self.PROXY_GRACE: continue  # ölü olanı ensure_proxy doğurur
+            why = self.proxy_fault(p.pid)
+            info["bad"] = info["bad"] + 1 if why else 0
+            if info["bad"] >= 2:  # tek seferlik okuma hatasına (yarım yazılmış kayıt) güvenme
+                log(f"proxy {key[0]}/{key[1]} bozuk ({why}); yeniden kuruluyor")
+                with self.lock:
+                    if self.proxies.get(key) is p: self.drop_proxy(key)
+
+    # ------------------------------------------------ ağ ve eş izleme
+    def check_network(self):
+        """Yerel IP'yi izle (elle `advertise` verilmediyse). Ağ geç gelirse ya da değişirse proxy'ler yeni adresle yeniden kurulur."""
+        if self.pinned: return
+        toward = next((p.addr for p in self.peers if p.up and p.addr), None)
+        ip = detect_local_ip(toward)
+        if ip is None:
+            if self.net_up is not False: log("ağ yok (yerel adres bulunamadı); ağ gelince kendiliğinden devam edilecek")
+            self.net_up = False
+            return
+        if self.net_up is False: log(f"ağ geri geldi: {ip}")
+        self.net_up = True
+        if ip != self.a.advertise:
+            log(f"yerel adres değişti: {self.a.advertise} -> {ip}")
+            self.a.advertise = ip
+            self.recycle("yerel adres değişti")
+
+    def poll_peer(self, p):
+        if time.time() < p.next_try: return
+        extra = [ip for lbl, ip in self.unclaimed.items() if p.label is None and not any(q.label == lbl for q in self.peers)]
+        err = None
+        for addr in p.candidates(extra)[:4]:
+            try:
+                r = http_json(addr, p.port, self.a.secret, "GET", "/sessions", timeout=3, ident=self.a.label)
+                if not isinstance(r.get("sessions"), list): raise ValueError("beklenmeyen yanıt")
+                break
+            except Exception as e:
+                err = e
+        else:
+            return self.peer_down(p, err)
+        self.peer_up(p, addr, r)
+
+    def peer_down(self, p, err):
+        now = time.time()
+        msg = (str(err) or err.__class__.__name__) if err else "adres yok"
+        who = f"{p.entry}" + (f" ({p.label})" if p.label else "")
+        if p.up is not False:
+            log(f"peer {who} erişilemiyor: {msg}"); p.since = now; p.last_note = now
+        elif now - p.last_note > 600:
+            log(f"peer {who} {fmt_dur(now - p.since)} süredir erişilemiyor: {msg}"); p.last_note = now
+        p.up = False; p.fails += 1; p.err = msg
+        p.next_try = now + min(self.a.interval * 2 ** min(p.fails - 1, 3), max(15.0, self.a.interval))  # 1,2,4,8 x interval; en çok ~15 sn
+
+    def peer_up(self, p, addr, r):
+        now = time.time()
+        label = r.get("label") or p.host
+        if p.up is False: log(f"peer {p.entry} ({label}) tekrar erişilebilir: {addr} ({fmt_dur(now - p.since)} sonra)")
+        elif p.up is None: log(f"peer {p.entry} ({label}) erişilebilir: {addr}")
+        if p.up is not True: p.since = now
+        if p.label and label != p.label:
+            log(f"uyarı: peer {p.entry} etiketi değişti: {p.label} -> {label} (adres başka bir makineye geçmiş olabilir)")
+        if p.addr and addr != p.addr:
+            log(f"peer {label}: çalışan adres {p.addr} -> {addr}")
+            self.recycle(f"{label} adresi değişti", label=label)
+        went_up = p.up is not True
+        p.label, p.addr, p.up, p.fails, p.err, p.next_try = label, addr, True, 0, "", 0.0
+        self.unclaimed.pop(label, None)
+        if not IPV4_RE.fullmatch(addr) and (went_up or not p.ips or now - p.ip_checked > 300):
+            p.ip_checked = now  # ad çözümü bu turda başarılı oldu; çözülen IP'yi, ad bir gün çözülmezse diye sakla
+            try: p.remember_ip(socket.gethostbyname(addr))
+            except OSError: pass
+        elif IPV4_RE.fullmatch(addr): p.remember_ip(addr)
+        self.save_state()
+        live = set()
+        for s in r["sessions"]:
+            if not isinstance(s, dict) or "pid" not in s or "name" not in s: continue
+            live.add((label, s["pid"]))
+            self.ensure_proxy(addr, p.port, s["pid"], s["name"], label)
+        with self.lock:
+            for key in [k for k in self.proxies if k[0] == label and k not in live]:
+                self.drop_proxy(key); log(f"removed proxy {key}")
+
+    def tick(self):
+        self.check_network()
+        self.verify_proxies()
+        for p in self.peers:
+            try: self.poll_peer(p)
+            except Exception as e:  # tek bir eşin bozuk yanıtı öbürlerinin ve döngünün ölmesine yol açmasın
+                log(f"peer {p.entry} yoklaması hata verdi: {e.__class__.__name__}: {e}")
+
+    def on_wake(self, gap):
+        self.wakes += 1
+        log(f"uyku/askıdan dönüş algılandı (~{fmt_dur(gap)}); eşler hemen yeniden yoklanıyor")
+        for p in self.peers: p.next_try = 0.0
+
+    def reconcile(self, gen=None):
+        """İzleme döngüsü. Uykuda monotonic saat durur ama duvar saati ilerler; bir `interval` uykusundan beklenenden
+        çok geç dönmek, makinenin uyuduğu (ya da sürecin askıya alındığı) demektir."""
+        gen = self.gen if gen is None else gen
+        while gen == self.gen:
+            try: self.tick()
+            except Exception as e:
+                log(f"izleme turu hata verdi, sürüyor: {e.__class__.__name__}: {e}")
+            self.beat = time.monotonic()
+            t0 = self.clock()
+            time.sleep(self.a.interval)
+            gap = self.clock() - t0 - self.a.interval
+            if gap > max(20.0, self.a.interval * 3): self.on_wake(gap)
+
+    def watchdog(self):
+        """İzleme döngüsü takılırsa (örn. cevap vermeyen ad çözümü) yenisini başlat; eski, uyandığında kuşağı geçmiş görüp çıkar."""
+        limit = self.STALL_LIMIT or max(90.0, self.a.interval * 20)
+        while True:
+            time.sleep(self.WATCH_EVERY)
+            stalled = time.monotonic() - self.beat
+            if stalled > limit:
+                self.restarts += 1
+                log(f"izleme döngüsü {fmt_dur(stalled)} süredir ilerlemiyor; yeniden başlatılıyor")
+                self.gen += 1; self.beat = time.monotonic()
+                threading.Thread(target=self.reconcile, args=(self.gen,), daemon=True).start()
+
+    def status(self):
+        now = time.time()
+        return {"label": self.a.label, "version": __version__, "uptime": int(now - self.started),
+                "advertise": self.a.advertise, "advertise_auto": not self.pinned, "network": self.net_up,
+                "tick_age": round(time.monotonic() - self.beat, 1), "wakes": self.wakes, "restarts": self.restarts,
+                "proxies": len(self.proxies),
+                "peers": [{"entry": p.entry, "label": p.label, "addr": p.addr, "up": p.up, "since": int(now - p.since),
+                           "fails": p.fails, "error": p.err, "ips": p.ips} for p in self.peers]}
+
+    # ------------------------------------------------ teslimat
+    def reply_origin(self, o, observed=None):
         """Uzak göndericinin yerel temsilcisi: (from yolu, from adı, proxy oturumu | None). Alıcı Claude cevabı ve
-        makbuzu bu yola yazar; proxy yoksa (henüz doğmadı) cevap yolu olmayan sahte bir yol kullanılır."""
+        makbuzu bu yola yazar; proxy yoksa (henüz doğmadı) cevap yolu olmayan sahte bir yol kullanılır.
+        Proxy gerekiyorsa eşe bilinen çalışan adresle, yoksa göndericinin bildirdiği adresle (loopback/boşsa isteğin
+        geldiği adresle) bağlanılır."""
         px = None
         if o.get("pid") is not None and o.get("host"):
             label = o.get("label", o["host"])
-            self.ensure_proxy(o["host"], o["port"], o["pid"], o["name"], label)
+            host, port = self.addr_for(label) or (o["host"], o["port"])
+            if observed and (host.startswith("127.") or host in ("0.0.0.0", "localhost")) and not observed.startswith("127."):
+                host = observed
+            self.ensure_proxy(host, port, o["pid"], o["name"], label)
             for _ in range(30):
                 px = self.proxy_sock_for(label, o["pid"])
                 if px: break
@@ -757,23 +1033,23 @@ class Relay:
                 log(f"proxy üzerinden teslim edilemedi ({e}); doğrudan teslim ediliyor, makbuzlar ulaşmayabilir")
         deliver_local(target, frame)
 
-    def deliver(self, body):
+    def deliver(self, body, observed=None):
         target = next((s for s in local_sessions() if s["pid"] == body["to_pid"]), None)
         if not target: return {"ok": False, "error": "target session not found"}
-        from_path, from_name, px = self.reply_origin(body["origin"])
+        from_path, from_name, px = self.reply_origin(body["origin"], observed)
         content = rewrite_from(body["content"], from_path, from_name)
         self.hand_over(target, px, make_frame(content, from_path, body.get("msg_id")))
         log(f"delivered to '{target['name']}' (pid {target['pid']}) from {from_name}")
         return {"ok": True, "delivered_to": target["name"]}
 
-    def control(self, body):
+    def control(self, body, observed=None):
         """Uzak alıcının makbuzunu (peer_message_status) yerel göndericiye ilet; orig_msg_id relay boyunca
         korunduğu için Claude makbuzu kendi gönderdiği mesajla eşleştirir."""
         target = next((s for s in local_sessions() if s["pid"] == body["to_pid"]), None)
         if not target: return {"ok": False, "error": "target session not found"}
         f = sanitize_receipt(body.get("frame"))
         if f is None: return {"ok": False, "error": "unsupported control frame"}
-        from_path, from_name, px = self.reply_origin(body["origin"])
+        from_path, from_name, px = self.reply_origin(body["origin"], observed)
         self.hand_over(target, px, {"msgV": 1, "msg_id": str(uuid.uuid4()), "type": "control", **f, "from": f"uds:{from_path}"})
         log(f"receipt {f['status']} for {f.get('orig_msg_id', '?')[:8]} delivered to '{target['name']}' (pid {target['pid']}) from {from_name}")
         return {"ok": True, "delivered_to": target["name"]}
@@ -786,6 +1062,7 @@ class Relay:
             def _auth(self):
                 if self.headers.get(SECRET_HEADER) != relay.a.secret:
                     self.send_response(401); self.end_headers(); return False
+                relay.learn((self.headers.get(LABEL_HEADER) or "")[:64], self.client_address[0])
                 return True
             def _json(self, code, obj):
                 b = json.dumps(obj).encode(); self.send_response(code)
@@ -800,6 +1077,8 @@ class Relay:
                 if not self._auth(): return
                 if path == "/sessions":
                     return self._json(200, {"label": relay.a.label, "sessions": local_sessions()})
+                if path == "/status":
+                    return self._json(200, relay.status())
                 self._json(404, {"error": "not found"})
             def do_POST(self):
                 if not self._auth(): return
@@ -811,14 +1090,15 @@ class Relay:
                     self._json(200, {"ok": True})
                     return threading.Thread(target=srv.shutdown, daemon=True).start()
                 if self.path in ("/deliver", "/control"):
-                    try: return self._json(200, (relay.deliver if self.path == "/deliver" else relay.control)(body))
+                    try: return self._json(200, (relay.deliver if self.path == "/deliver" else relay.control)(body, self.client_address[0]))
                     except Exception as e: return self._json(500, {"ok": False, "error": str(e)})
                 self._json(404, {"error": "not found"})
 
         srv = ThreadingHTTPServer((self.a.bind, self.a.port), H)
         log(f"relay '{self.a.label}' v{__version__} listening on {self.a.bind}:{self.a.port}, "
-            f"advertise={self.a.advertise}, peers={self.a.peer}")
+            f"advertise={self.a.advertise}{'' if self.pinned else ' (otomatik izleniyor)'}, peers={self.a.peer}")
         threading.Thread(target=self.reconcile, daemon=True).start()
+        threading.Thread(target=self.watchdog, daemon=True).start()
         def bye(*_): sys.exit(0)
         install_term_handlers(bye)
         try:
@@ -844,6 +1124,18 @@ def print_sessions(sessions, indent="  "):
         print(f"{indent}{s['pid']:>6}  {s['status'] or '-':<6} {s['name']}")
 
 
+def relay_status(port, secret):
+    """Çalışan relay'in kendi izleme durumu (Relay.status); eski sürüm /status bilmez ya da secret yanlışsa None."""
+    try: return http_json("127.0.0.1", port, secret or "", "GET", "/status", timeout=2)
+    except Exception: return None
+
+
+def peer_line(p):
+    if p["up"]: return f"{p['entry']}  UP  label={p['label']} adres={p['addr']} ({fmt_dur(p['since'])} süredir)"
+    if p["up"] is False: return f"{p['entry']}  DOWN {fmt_dur(p['since'])} süredir; relay kendiliğinden deniyor: {p['error']}"
+    return f"{p['entry']}  henüz denenmedi"
+
+
 def cmd_who(a, cfg):
     """Kim var? Yerel relay, yerel oturumlar, proxy'ler ve eşlerdeki oturumlar."""
     port = resolve(a, cfg, "port", DEFAULT_PORT)
@@ -855,6 +1147,12 @@ def cmd_who(a, cfg):
     try:
         h = http_json("127.0.0.1", port, "", "GET", "/health", timeout=2)
         print(f"relay: UP  label={h['label']} v{h['version']} peers={h['peers']} proxies={h['proxies']}")
+        st = relay_status(port, secret)
+        if st:
+            net = {True: "var", False: "YOK", None: "?"}[st["network"]]
+            print(f"       adres={st['advertise']}{' (otomatik izleniyor)' if st['advertise_auto'] else ''}  ağ={net}  "
+                  f"uyanış={st['wakes']}  onarım={st['restarts']}")
+            for pr in st["peers"]: print(f"       {peer_line(pr)}")
     except Exception as e:
         print(f"relay: DOWN on 127.0.0.1:{port} ({e.__class__.__name__})  -> 'peerlink up' ile başlat")
     sess = local_sessions(include_proxies=True)
@@ -971,6 +1269,13 @@ def cmd_doctor(a, cfg):
         if h["label"] != label: warn(f"çalışan relay'in etiketi ({h['label']}) config'ten ({label}) farklı; eski config ile başlatılmış")
     except Exception as e:
         fail(f"relay DOWN (127.0.0.1:{port}: {e.__class__.__name__})", "peerlink up -d")
+    st = relay_status(port, secret) if relay_up else None
+    if st:  # relay kendi kendini izler; burada yalnızca gördüğünü göster (uyarılar geçici olabilir, kendiliğinden düzelir)
+        net_ok = st["network"] is not False
+        (ok if net_ok else warn)(f"relay'in gördüğü yerel adres: {st['advertise']}" + (" (otomatik izleniyor)" if st["advertise_auto"] else " (config'te sabit)")
+                                 + ("" if net_ok else "; ağ yok, gelince kendiliğinden devam eder"))
+        (ok if st["tick_age"] < 60 else warn)(f"relay izleme döngüsü canlı (son tur {st['tick_age']:.0f} sn önce)")
+        for pr in st["peers"]: (ok if pr["up"] else warn)(f"relay'in eş görüşü: {peer_line(pr)}")
     ok(f"proxy oturum: {len(prox)}") if prox else (warn("hiç proxy yok: eşler erişilemiyor ya da orada oturum yok") if relay_up else None)
     if SERVICE:
         if autostart_enabled():
@@ -1474,12 +1779,11 @@ def cmd_up(a, cfg):
     a.bind = resolve(a, cfg, "bind", "0.0.0.0")
     a.label = resolve(a, cfg, "label", HOSTNAME)
     a.interval = float(resolve(a, cfg, "interval", 5))
-    a.advertise = resolve(a, cfg, "advertise")
-    if not a.advertise:
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("10.255.255.255", 1)); a.advertise = s.getsockname()[0]
-        except Exception:
-            a.advertise = "127.0.0.1"
+    explicit_advertise = resolve(a, cfg, "advertise")
+    # Elle verilmediyse relay yerel IP'yi çalışırken izler (Wi-Fi değişimi, geç gelen ağ); 127.0.0.1 yalnızca ağ hiç yokken başlangıç değeri.
+    a.advertise = explicit_advertise or detect_local_ip() or "127.0.0.1"
+    a.advertise_pinned = bool(explicit_advertise)
+    a.state_path = os.path.join(os.path.dirname(os.path.abspath(a.config or CONFIG_PATH)), "state.json")
     h = relay_health(a.port)
     if h:
         via = SERVICE.kind if supervised_active() else f"pid {read_pid() or '?'}"
@@ -1492,7 +1796,8 @@ def cmd_up(a, cfg):
         # Çocuk süreç için argümanları çözümlenmiş değerlerden kur (sys.argv'yi kopyalama: restart kendine dönerdi).
         # secret komut satırına yazılmaz (ps'te görünmesin); ortam değişkeniyle geçer.
         argv = (["--config", a.config] if a.config else []) + ["up", "--port", str(a.port), "--bind", a.bind,
-                "--label", a.label, "--interval", str(a.interval), "--advertise", a.advertise]
+                "--label", a.label, "--interval", str(a.interval)]
+        if explicit_advertise: argv += ["--advertise", explicit_advertise]  # tespit edileni geçirme: çocuk kendisi izlesin
         for pr in a.peer: argv += ["--peer", pr]
         os.makedirs(os.path.dirname(PID_PATH), exist_ok=True)
         logf = open(LOG_PATH, "ab")

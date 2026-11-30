@@ -30,6 +30,25 @@ Doğrulananlar:
 Testin bir şey ölçtüğünü görmek için teslimatı relay'e geri çevir (`hand_over` içinde `if px:` → `if False:`):
 pid kısıtı ve makbuz adımları düşmelidir.
 
+## Kendi kendini onarma testi
+
+```
+python3 scripts/selfheal_test.py       # Windows: python scripts\selfheal_test.py
+```
+
+Yaklaşık 1 dakika. Aynı yalıtım (geçici dizinler, sahte oturumlar); ayrıca alt süreçteki relay'de `detect_local_ip` bir
+dosyadan okunur (ağ değişimini taklit eder) ve bekçi/proxy bekleme süreleri kısaltılır. Doğrulananlar:
+
+- IP değişince `advertise` güncellenir ve proxy'ler yeniden kurulur; ağ kaybında ya da aynı IP'ye dönüşte gereksiz churn olmaz.
+- Kaydı ya da socket'i silinmiş proxy yeniden doğar (socket adımı Windows'ta atlanır: pipe'ın dosyası yok).
+- Takılan izleme döngüsü bekçi tarafından yenilenir.
+- Config'teki eş adresi geçersizken eşin kendi isteğinden IP öğrenilir; relay yeniden başlayınca hatırlanan IP kullanılır.
+- Bozuk yanıt veren bir eş döngüyü öldürmez.
+- Uykudan dönüş (duvar saati sıçraması) algılanır ve geri çekilme sıfırlanır.
+
+Testin bir şey ölçtüğünü görmek için bir onarımı bozdur: `verify_proxies` başına `return`, `learn` başına `return` ya da
+`reconcile` içindeki `self.on_wake(gap)` çağrısını `if False:` yap; ilgili adım düşmelidir.
+
 ## Kurulum sihirbazı
 
 `peerlink setup` etkileşimlidir. Gerçek config'e dokunmadan denemek için ayrı bir config dosyası ve `--no-start` ver:

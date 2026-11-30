@@ -15,7 +15,9 @@ macOS, Linux ve Windows desteklenir.
   ver (`read_json`/`write_json`). Windows'ta pipe yolları ters eğik çizgi içerir: `re.sub` yerine koyma dizesinde lambda kullan.
 - Testler gerçek oturum gerektirmez: `python3 scripts/receipt_test.py` izole (geçici dizin) relay + sahte oturumlarla
   mesaj ve makbuz yollarını doğrular, çalışan relay'e dokunmaz; değişiklikten sonra bunu çalıştır (mümkünse her platformda; yeşil sonuç diğer platform için kanıt değil).
-  `scripts/roundtrip_test.py` elle gidiş-dönüş içindir. Adımlar `docs/TESTING.md`.
+  `scripts/selfheal_test.py` relay'in kendi kendini onarmasını (IP değişimi, eş adresi, uyku, bozuk proxy, takılan döngü) aynı
+  yalıtımla sınar; `Relay` izleme/onarma mantığına dokununca onu da çalıştır. `scripts/roundtrip_test.py` elle gidiş-dönüş
+  içindir. Adımlar `docs/TESTING.md`.
 - Alıcı Claude makbuzu/cevabı yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynı pid ise yazar:
   alıcıya teslimatı daima `from`'daki proxy süreci yapmalı (`deliver_via_proxy`), relay sürecinin kendisi değil.
 - Kurulum betikleri (`install.sh` / `install.ps1`, `bootstrap.*`) yalnızca kurar (komut + skill) ve argüman almaz;
