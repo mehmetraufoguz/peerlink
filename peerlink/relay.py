@@ -1782,6 +1782,8 @@ class WindowsStartup:
 
 
 def _pick_service():
+    # tests under a temporary HOME must not touch the user's real launchd/systemd job: its label is global, not per-HOME
+    if os.environ.get("PEERLINK_NO_SERVICE"): return None
     if IS_MAC: return Launchd()
     if IS_WIN: return WindowsStartup()
     if sys.platform.startswith("linux") and shutil.which("systemctl"): return Systemd()

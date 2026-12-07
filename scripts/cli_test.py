@@ -3,7 +3,9 @@
 Runs on macOS, Linux and Windows (the interactive wizard check needs a pty, so it is skipped on Windows).
 
 Everything happens under a temporary HOME (HOME / USERPROFILE), so ~/.config/peerlink, ~/.claude and a running relay are
-not touched. No relay is started: the wizard runs with --no-start.
+not touched. PEERLINK_NO_SERVICE=1 hides launchd/systemd from the relay, because the service label is global (not per-HOME)
+and a `down` or `restart` would otherwise stop the real service. The wizard runs with --no-start, except one case that
+starts a loopback-only relay inside the temporary HOME.
 
 Usage: python3 scripts/cli_test.py        (exit code 0 = all passed)
 """
@@ -25,6 +27,7 @@ def check(name, cond, detail=""):
 def run(home, *args, stdin=None, extra_env=None):
     env = {**os.environ, "HOME": home, "USERPROFILE": home, "PYTHONIOENCODING": "utf-8"}
     for k in ("PEERLINK_SECRET", "PEERLINK_SESS_DIR", "PEERLINK_SOCK_DIR"): env.pop(k, None)
+    env["PEERLINK_NO_SERVICE"] = "1"  # never touch the real launchd/systemd job (its label is global, not per-HOME)
     env.update(extra_env or {})
     return subprocess.run([sys.executable, "-m", "peerlink", *args], cwd=REPO, env=env, input=stdin,
                           capture_output=True, text=True, timeout=60)
@@ -114,7 +117,7 @@ def test_wizard(home):
     import pty, select, time
 
     def drive(answers):
-        env = {**os.environ, "HOME": home, "USERPROFILE": home, "PYTHONIOENCODING": "utf-8"}
+        env = {**os.environ, "HOME": home, "USERPROFILE": home, "PYTHONIOENCODING": "utf-8", "PEERLINK_NO_SERVICE": "1"}
         for k in ("PEERLINK_SECRET", "PEERLINK_SESS_DIR", "PEERLINK_SOCK_DIR"): env.pop(k, None)
         pid, fd = pty.fork()
         if pid == 0:

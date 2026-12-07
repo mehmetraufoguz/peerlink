@@ -59,7 +59,9 @@ python3 scripts/cli_test.py            # Windows: python scripts\cli_test.py
 ```
 
 About 20 seconds. Everything runs under a temporary HOME, so your real config, `~/.claude` and any running relay are
-untouched. It verifies:
+untouched. It also sets `PEERLINK_NO_SERVICE=1`, which hides launchd/systemd from peerlink: the service label is global,
+not per-HOME, so without it a `down` or `restart` in the test would stop your real autostart service. Do the same in
+any other script that runs `peerlink down`/`restart`/`setup` under a temporary HOME. It verifies:
 
 - Pairing codes: format, uniqueness, and that typed or pasted codes are normalized (case, spaces, dashes) while older
   long secrets and self-chosen passphrases are left alone.

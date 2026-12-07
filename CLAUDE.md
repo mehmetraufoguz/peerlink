@@ -18,7 +18,10 @@ macOS, Linux and Windows are supported.
   isolated (temporary directory) relay and fake sessions and doesn't touch a running relay; run it after every change
   (on every platform if you can; a green result on one platform is no evidence for another).
   `scripts/selfheal_test.py` tests the relay's self-healing (IP change, peer address, sleep, broken proxy, stuck loop)
-  with the same isolation; run it too when you touch the `Relay` monitoring/repair logic. `scripts/roundtrip_test.py`
+  with the same isolation; run it too when you touch the `Relay` monitoring/repair logic. `scripts/cli_test.py` covers
+  the onboarding path (setup wizard, pairing codes, `peerlink skill`, brew/scoop detection); anything that runs
+  `down`/`restart`/`setup` under a temporary HOME must set `PEERLINK_NO_SERVICE=1`, because the launchd/systemd job label
+  is global and the real autostart service would be stopped. `scripts/roundtrip_test.py`
   is for manual round trips. Steps are in `docs/TESTING.md`.
 - The recipient Claude only writes a receipt/reply if the process that delivered the message and the process listening
   on the `from` socket have the same pid: delivery to the recipient must always be done by the proxy process behind
