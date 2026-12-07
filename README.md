@@ -1,16 +1,58 @@
 # peerlink
 
-Claude Code oturumlarını **aynı ağdaki başka bilgisayarlarla** konuşturur. Uzak makinedeki oturumlar bu makinede
-`ListAgents` çıktısında `<makine adı>/<oturum adı>` olarak görünür; normal `SendMessage` ile yazarsın, cevap geri gelir.
-Mesajlar yalnızca yerel ağda dolaşır, Anthropic sunucularından ve internetten geçmez.
+<p align="center"><b>Let Claude Code sessions on different computers message each other over your LAN.</b></p>
 
-macOS, Linux ve Windows'ta çalışır; makineler karışık olabilir (Mac ↔ Windows gibi).
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <img alt="Python 3.9+" src="https://img.shields.io/badge/python-3.9%2B-blue.svg">
+  <img alt="Platforms: macOS, Linux, Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
+  <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen.svg">
+  <a href="https://github.com/mehmetraufoguz/peerlink/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/mehmetraufoguz/peerlink?style=social"></a>
+</p>
 
-## Kurulum
+<p align="center">
+  <img src="assets/peerlink-demo.gif" width="800" alt="Animation: a Claude Code session on a Mac sees a remote session on a Windows PC in ListAgents, sends it a message with SendMessage over the LAN, and gets the reply back.">
+</p>
 
-Gereken: **Python 3.9+** ve **git**. Her makinede iki adım.
+**peerlink** connects [Claude Code](https://claude.com/claude-code) sessions that run on **different machines on the
+same network**. Sessions on a remote machine show up in `ListAgents` as `<machine name>/<session name>`; you message
+them with the normal `SendMessage` tool and the reply comes back the same way. peerlink itself only talks over your
+local network, never through the internet or Anthropic's servers.
 
-### 1. Kur
+It works on macOS, Linux and Windows, and the machines can be mixed (Mac ↔ Windows, for example). It is a single Python
+file with no dependencies.
+
+> peerlink is an independent open-source project. It is not affiliated with or endorsed by Anthropic. "Claude" and
+> "Claude Code" are trademarks of Anthropic.
+
+## Why peerlink
+
+Claude Code's built-in cross-session messaging only reaches sessions on the **same computer**. If your agents live on
+different machines, they can't talk to each other. peerlink bridges that gap:
+
+- A backend agent on your Mac asks a frontend agent on your Windows PC whether an endpoint is ready.
+- A session on a laptop hands work to a session on a beefier desktop or home-lab server.
+- Several agents, one per machine, coordinate on a shared project without you copy-pasting between terminals.
+
+It is not an MCP server and needs no changes to Claude Code. Remote sessions are exposed through the same local
+messaging mechanism Claude Code already uses, so `ListAgents` and `SendMessage` work unchanged.
+
+## Features
+
+- **Remote sessions look local.** They are listed in `ListAgents` and reachable with `SendMessage`; replies and
+  delivery receipts (held, denied, expired, dropped) travel back too.
+- **LAN only.** Plain HTTP between machines on one port (7437), authenticated with a shared secret.
+- **Cross-platform.** macOS, Linux and Windows, in any combination.
+- **Zero dependencies.** Python 3.9+ standard library only.
+- **Self-healing.** Survives Wi-Fi changes, DHCP address changes, laptop sleep and crashed helpers without a restart.
+- **Guided setup.** `peerlink setup` asks three questions and starts the relay.
+- **Ships a Claude Code skill** so Claude itself can install, diagnose and use peerlink for you.
+
+## Install
+
+Requirements: **Python 3.9+** and **git**. Two steps on every machine.
+
+### 1. Install
 
 **macOS / Linux** (Terminal):
 
@@ -24,178 +66,203 @@ curl -fsSL https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootst
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.ps1)))
 ```
 
-Bu komut `peerlink` komutunu ve Claude Code skill'ini kurar. Henüz hiçbir makineyle bağlamaz. Bittikten sonra
-**yeni bir terminal aç** (komutun tanınması için).
+This installs the `peerlink` command and the Claude Code skill. It does not connect to any other machine yet. When it
+finishes, **open a new terminal** so the command is found.
 
-### 2. Bağla
+### 2. Connect
 
-```
+```bash
 peerlink setup
 ```
 
-Üç şey sorar:
+It asks three questions:
 
-| Soru | Ne yazacaksın |
+| Question | What to enter |
 |---|---|
-| **Bu makinenin adı** | Kısa bir ad: `macA`, `ofis-pc`. Diğer makinelerde oturumların `macA/<oturum>` diye görünür. Her makinede farklı olmalı. |
-| **Gizli anahtar** | Tüm makinelerde **aynı** olan bir parola. **İlk makinede boş bırak:** yeni bir anahtar üretip ekranda gösterir. **Diğer makinelerde** o anahtarı yaz (yazarken görünmez, yapıştırabilirsin). |
-| **Karşı makinenin IP'si** | Bağlanacağın makinenin yerel IP'si, örneğin `192.168.1.20`. Birden fazlaysa virgülle ayır. |
+| **Name of this machine** | A short name such as `macA` or `office-pc`. Your sessions appear as `macA/<session>` on the other machines, so every machine needs a different name. |
+| **Shared secret** | One passphrase that is **the same on all machines**. **On the first machine leave it empty:** peerlink generates a secret and shows it once. **On the other machines** paste that secret (typing is hidden). |
+| **IP of the other machine** | The local IP of the machine you are connecting to, for example `192.168.1.20`. Separate several with commas. |
 
-Sonra config'i yazar, relay'i başlatır, isterse oturum açılışında otomatik başlamasını ayarlar ve kontrol çıktısı verir.
-`HAZIR` yazıyorsa o makine tamamdır.
+It then writes the config, starts the relay, optionally sets it to start at login, and runs a health check. If the
+check says `READY`, that machine is done.
 
-IP'yi öğrenmek için karşı makinede: macOS `ipconfig getifaddr en0` · Linux `hostname -I` · Windows `ipconfig`
-(IPv4 adresi).
+To find a machine's IP: macOS `ipconfig getifaddr en0` · Linux `hostname -I` · Windows `ipconfig` (IPv4 Address).
 
-### İki makine örneği
+### Example with two machines
 
-Mac'in IP'si `192.168.1.10`, Windows'unki `192.168.1.20`.
+The Mac has IP `192.168.1.10`, the Windows PC has `192.168.1.20`.
 
-| | Mac'te `peerlink setup` | Windows'ta `peerlink setup` |
+| | `peerlink setup` on the Mac | `peerlink setup` on Windows |
 |---|---|---|
-| Ad | `macA` | `winB` |
-| Anahtar | boş bırak, çıkan anahtarı not al | Mac'te çıkan anahtarı yaz |
+| Name | `macA` | `winB` |
+| Secret | leave empty, note the generated secret | enter the secret the Mac generated |
 | IP | `192.168.1.20` | `192.168.1.10` |
 
-Her makine **diğerinin** IP'sini girer. Üç makine olursa her biri diğer ikisini girer.
+Each machine enters the **other** machine's IP. With three machines, each one enters the other two.
 
-### Windows: güvenlik duvarı
+### Windows: firewall
 
-Diğer makinelerin Windows'a ulaşabilmesi için gelen bağlantıya izin ver (bir kez, **yönetici** PowerShell'de).
-Yapmazsan mesajlar yalnızca Windows'tan çıkar, geri dönmez:
+Allow incoming connections once so other machines can reach Windows (run in an **administrator** PowerShell). Without
+this, messages leave Windows but replies never come back:
 
 ```powershell
 New-NetFirewallRule -DisplayName peerlink -Direction Inbound -Protocol TCP -LocalPort 7437 -Action Allow -Profile Private
 ```
 
-Ağın "Özel" olmalı (`Get-NetConnectionProfile` çıktısında `NetworkCategory : Private`). "Public" ise komuttaki
-`-Profile Private` yerine `-Profile Any` yaz.
+Your network should be of type Private (`Get-NetConnectionProfile` shows `NetworkCategory : Private`). If it is
+Public, use `-Profile Any` instead of `-Profile Private`.
 
-## Kullanım
+## Usage
 
-Bağlandıktan sonra Claude Code oturumunda:
+Once connected, inside a Claude Code session:
 
-1. `ListAgents` çağır: `macB/Super Frontend` gibi eğik çizgili satırlar uzak oturumlardır.
-2. `SendMessage` ile `to` alanına o adı aynen yaz. Cevap aynı yoldan gelir.
+1. Call `ListAgents`. Rows with a slash, like `winB/Frontend`, are remote sessions.
+2. Call `SendMessage` and put that exact name in `to`. The reply comes back the same way.
 
-Oturumlara ad vermek işi kolaylaştırır: `claude --name "API"` ya da oturum içinde `/rename API`. Adsız oturumlar
-`session-<pid>` olarak listelenir. Karşı makinedeki oturumun hiçbir şey yapması gerekmez; orada relay çalışıyor olması yeter.
+Naming your sessions makes this easier: `claude --name "API"`, or `/rename API` inside a session. Unnamed sessions are
+listed as `session-<pid>`. The session on the other machine doesn't have to do anything; the relay just has to be
+running there.
 
-### Komutlar
+### Commands
 
-| Komut | Ne yapar |
+| Command | What it does |
 |---|---|
-| `peerlink setup` | Bu makineyi bağlar (ad, anahtar, IP sorar), relay'i başlatır |
-| `peerlink who` | Relay durumu, yerel oturumlar, uzak oturumlar |
-| `peerlink doctor` | Kurulumu denetler, sorun varsa ne yapacağını söyler |
-| `peerlink peer add <IP>` / `peer rm <IP>` / `peer ls` | Bağlı makineleri yönet (relay kendiliğinden yeniden başlar) |
-| `peerlink up -d` / `down` / `restart` | Relay'i başlat / durdur / yeniden başlat |
-| `peerlink autostart on` / `off` / `status` | Oturum açılışında otomatik başlat |
-| `peerlink update` | Son sürüme güncelle |
-| `peerlink label [ad]` / `secret` / `config` | Adı göster-değiştir / anahtarı değiştir / config'i göster |
-| `peerlink send macB/"Oturum" "metin"` | Relay'siz tek seferlik mesaj (cevap dönmez) |
-| `peerlink clean` | Ölü kayıtları temizle |
+| `peerlink setup` | Connect this machine (asks name, secret, IP) and start the relay |
+| `peerlink who` | Relay status, local sessions, remote sessions |
+| `peerlink doctor` | Check the installation and say what to do about any problem |
+| `peerlink peer add <IP>` / `peer rm <IP>` / `peer ls` | Manage connected machines (the relay restarts itself) |
+| `peerlink up -d` / `down` / `restart` | Start / stop / restart the relay |
+| `peerlink autostart on` / `off` / `status` | Start the relay at login |
+| `peerlink update` | Update to the latest version |
+| `peerlink label [name]` / `secret` / `config` | Show or change the name / change the secret / show the config |
+| `peerlink send winB/"Frontend" "text"` | One-off message without a running relay (no reply comes back) |
+| `peerlink clean` | Remove dead proxy entries |
 
-Yeni bir makine eklemek için yeni makinede kur ve `peerlink setup` çalıştır; mevcut makinelerde yalnızca
-`peerlink peer add <yeni makinenin IP'si>` yeterli.
+To add a new machine, install and run `peerlink setup` on it, then run `peerlink peer add <new machine's IP>` on each
+existing machine.
 
-### Otomatik başlatma
+### Start at login
 
-`peerlink setup` bunu sorar; sonradan `peerlink autostart on`. macOS'ta launchd, Linux'ta `systemd --user`
-(oturum açmadan başlaması için bir kez `loginctl enable-linger $USER`), Windows'ta Başlangıç klasörü kullanılır.
-macOS ve Linux relay'i çökerse yeniden başlatır; Windows'ta bir sonraki oturum açılışını bekler.
+`peerlink setup` offers this; you can also run `peerlink autostart on` later. It uses launchd on macOS,
+`systemd --user` on Linux (run `loginctl enable-linger $USER` once if it should start without a login session) and the
+Startup folder on Windows. On macOS and Linux a crashed relay is restarted; on Windows it waits for the next login.
 
-### Kendi kendini onarma
+### Self-healing
 
-Uzun süre kapalı kalan ya da Wi-Fi değiştiren bir makinede `peerlink restart` gerekmez; relay kendi durumunu izler ve
-düzeltir:
+A machine that was asleep for hours or switched Wi-Fi doesn't need `peerlink restart`. The relay watches its own state
+and repairs it:
 
-| Durum | Relay ne yapar |
+| Situation | What the relay does |
 |---|---|
-| Relay ağ gelmeden başladı ya da Wi-Fi değişti (bu makinenin IP'si değişti) | IP'yi her turda yeniden bulur; değişince proxy'leri yeni adresle yeniden kurar. Ağ yokken bekler, gelince devam eder. Config'te elle `advertise` verdiysen o sabit kalır |
-| Eş makineye ulaşılamıyor (kapalı, başka ağda, `.local` adı çözülmüyor) | Her turda yeniden dener, aralığı kısa tutar (en çok ~15 sn). Önceden çözülen IP'yi ve eşin kendi isteğinden öğrendiği IP'yi de dener; eşin IP'si DHCP ile değişse bile bu makineye bir kez istek atması yeter. Çalışan adres değişince proxy'leri taşır |
-| Makine uykudan döndü | Uyanışı algılar, beklemeden eşleri yoklar |
-| Proxy süreci yaşıyor ama kaydı/socket'i silinmiş ya da yanıt vermiyor | Proxy'yi yeniden doğurur |
-| İzleme döngüsü hata verdi ya da takıldı | Döngü hatada ölmez; takılırsa bekçi yenisini başlatır |
+| It started before the network was up, or Wi-Fi changed (this machine's IP changed) | Re-detects its IP every cycle and rebuilds the proxies with the new address. Waits while there is no network and carries on when it returns. A fixed `advertise` in the config is left alone |
+| A peer is unreachable (off, on another network, `.local` name doesn't resolve) | Retries every cycle with a short interval (at most ~15 s). Also tries the previously resolved IP and the IP the peer last called from, so even if the peer's IP changed via DHCP, one request from it to this machine is enough. Moves the proxies when the working address changes |
+| The machine woke from sleep | Detects the wake-up and polls peers immediately |
+| A proxy process is alive but its registration or socket was deleted, or it isn't responding | Respawns the proxy |
+| The monitoring loop raised an error or got stuck | The loop doesn't die on errors; if it hangs, a watchdog starts a new one |
 
-Durumu görmek için `peerlink who` (adres, ağ, eşlerin UP/DOWN süresi) ya da `peerlink doctor`. Olanlar `~/.peerlink.log`'a
-yazılır; eş erişilemezse yalnızca bir kez, sonra en çok 10 dakikada bir. Hatırlanan eş IP'leri `~/.config/peerlink/state.json`
-içindedir (elle düzenlenmez, silinebilir). Bunlar config'i değiştirmez; yalnızca `peers` listesini ya da `advertise`'ı
-elle değiştirdiysen `peerlink restart` gerekir.
+To see the state, run `peerlink who` (address, network, how long each peer has been UP/DOWN) or `peerlink doctor`.
+Events are written to `~/.peerlink.log`; an unreachable peer is logged once, then at most every 10 minutes. Remembered
+peer IPs live in `~/.config/peerlink/state.json` (not meant to be edited; safe to delete). None of this changes your
+config; only if you edit `peers` or `advertise` by hand do you need `peerlink restart`.
 
-### Güncelleme
+### Update
 
-```
+```bash
 peerlink update
 ```
 
-## Sorun giderme
+## Troubleshooting
 
-Önce `peerlink doctor` çalıştır; sorunu ve çözümü yazar. Sık karşılaşılanlar:
+Run `peerlink doctor` first: it names the problem and the fix. Common cases:
 
-| Belirti | Sebep ve çözüm |
+| Symptom | Cause and fix |
 |---|---|
-| `peerlink` komutu bulunamadı | Yeni bir terminal aç. Olmazsa: `python3 -m peerlink ...` (Windows: `python -m peerlink ...`) |
-| `eş ... 401` | Makinelerdeki anahtar farklı. `peerlink secret` ile aynısını gir |
-| `eş ... zaman aşımı` | IP yanlış, makine kapalı ya da güvenlik duvarı 7437'yi kesiyor (Windows: yukarıdaki kural) |
-| `eş ... bağlantı reddedildi` | Makine açık ama orada relay çalışmıyor (`peerlink up -d`) |
-| `eş etiketi seninle aynı` | İki makine aynı adı seçmiş; birinde `peerlink label <yeni ad>` |
-| Mesaj gidiyor, cevap dönmüyor | Karşı makine bu makineye ulaşamıyor: Windows güvenlik duvarı ya da yanlış ağ kartı. Çok ağ kartı olan Windows'ta config'e `"advertise": "<bu makinenin IP'si>"` ekle ve `peerlink restart` |
-| Uzak oturumlar `ListAgents`'ta yok | 5 saniye bekle; olmazsa `peerlink who` ve `peerlink doctor`. Eş DOWN görünüyorsa relay kendiliğinden yeniden dener, `restart` gerekmez |
+| `peerlink` command not found | Open a new terminal. If that doesn't help: `python3 -m peerlink ...` (Windows: `python -m peerlink ...`) |
+| `peer ... 401` | The secret differs between machines. Enter the same one with `peerlink secret` |
+| `peer ... timed out` | Wrong IP, machine is off, or a firewall blocks port 7437 (Windows: the rule above) |
+| `peer ... connection refused` | The machine is up but no relay is running there (`peerlink up -d`) |
+| `peer ... has the same label as you` | Two machines picked the same name; run `peerlink label <new name>` on one |
+| Messages go out but no reply comes back | The other machine can't reach this one: Windows firewall, or the wrong network adapter. On Windows with several adapters, add `"advertise": "<this machine's IP>"` to the config and run `peerlink restart` |
+| Remote sessions missing from `ListAgents` | Wait 5 seconds; if still missing, run `peerlink who` and `peerlink doctor`. If a peer shows DOWN the relay retries on its own, no `restart` needed |
 
-Log dosyası: `~/.peerlink.log`.
+The log file is `~/.peerlink.log`.
 
-## Nasıl çalışır
+## How it works
 
 ```
-Makine A                                     Makine B
-oturum X ──SendMessage "B/Y"──▶ proxy(B/Y) ──HTTP──▶ relay B ──▶ oturum Y
-oturum X ◀── relay A ◀──HTTP── proxy(A/X) ◀──SendMessage "A/X"── oturum Y
+Machine A                                     Machine B
+session X ──SendMessage "B/Y"──▶ proxy(B/Y) ──HTTP──▶ relay B ──▶ session Y
+session X ◀── relay A ◀──HTTP── proxy(A/X) ◀──SendMessage "A/X"── session Y
 ```
 
-Her makinede bir relay çalışır. Relay, bağlı makinelerin oturum listesini çeker ve her uzak oturum için yerel bir
-**proxy oturum** başlatır; proxy, Claude Code'un oturum kayıt defterine (`~/.claude/sessions/`) gerçek bir oturum
-gibi kaydolur. Proxy'ye yazılan mesaj HTTP ile karşı relay'e gider, o da hedef oturuma Claude Code'un kendi yerel
-protokolüyle teslim eder. Cevaplar ve alıcının makbuzları (mesaj onay için tutuldu, reddedildi, süresi doldu, düştü)
-aynı yoldan döner.
+Each machine runs one relay. The relay fetches the session list of every connected machine and starts a local **proxy
+session** for each remote session. A proxy registers in Claude Code's session registry (`~/.claude/sessions/`) like a
+real session. A message written to the proxy goes over HTTP to the relay on the other machine, which delivers it to the
+target session using Claude Code's own local protocol. Replies, and the recipient's receipts (message held for
+approval, denied, expired, dropped), come back the same way.
 
-Makineler arası taşıma HTTP'dir (port 7437), bu yüzden işletim sistemleri karışık olabilir. Yalnızca makinenin
-**içindeki** uç nokta işletim sistemine göre değişir:
+Between machines the transport is plain HTTP (port 7437), which is why operating systems can be mixed. Only the
+endpoint **inside** a machine depends on the OS:
 
-| | Yerel uç nokta | Otomatik başlatma |
+| | Local endpoint | Autostart |
 |---|---|---|
 | macOS | Unix socket `/tmp/cc-socks/<pid>.sock` | launchd |
 | Linux | Unix socket `/tmp/cc-socks/<pid>.sock` | systemd --user |
-| Windows | named pipe `\\.\pipe\LOCAL\cc-msg-<hex>` | Başlangıç klasörü |
+| Windows | named pipe `\\.\pipe\LOCAL\cc-msg-<hex>` | Startup folder |
 
-Bu fark `peerlink/relay.py` içindeki tek bir "platform katmanında" toplanır. Protokol Claude Code tarafından
-belgelenmemiştir; gözlemle çıkarılmış biçimi [docs/PROTOCOL.md](docs/PROTOCOL.md) anlatır.
+This difference lives in a single "platform layer" in `peerlink/relay.py`. The protocol is not documented by Claude
+Code; [docs/PROTOCOL.md](docs/PROTOCOL.md) describes the wire format as observed.
 
-## Güvenlik
+## Security
 
-- Tüm istekler paylaşılan gizli anahtarla (`X-Peerlink-Secret`) doğrulanır. Anahtar yalnızca bu kullanıcının
-  okuyabildiği config dosyasında durur, loga yazılmaz.
-- HTTP düz metindir: yalnızca güvendiğin ağda kullan, gerekirse önüne TLS reverse proxy koy.
-- Uzak oturuma mesaj göndermek, o makinedeki Claude'u kullanıcısı adına çalıştırabilir. Claude Code'un
-  `crossSessionInbound` ayarı (`accept` / `hold` / `refuse`) bu mesajlar için de geçerlidir.
-- Proxy'ler kendi rastgele token'larıyla kaydolur; uzak oturumların gerçek token'ları ağa çıkmaz.
+- Every request is authenticated with a shared secret (`X-Peerlink-Secret` header). The secret lives only in a config
+  file readable by your user and is never written to logs.
+- HTTP is plain text: use peerlink only on networks you trust, and put a TLS reverse proxy in front of it if you need to.
+- Sending a message to a remote session can make Claude on that machine act on behalf of its user. Claude Code's
+  `crossSessionInbound` setting (`accept` / `hold` / `refuse`) applies to these messages too.
+- Proxies register with their own random tokens; the real tokens of remote sessions never leave their machine.
+- Once a session receives a message, it is part of that session's conversation like any other prompt, and is handled by
+  Claude Code as usual.
 
-## Sınırlar
+## FAQ
 
-- Claude Code 2.1.296 (macOS) ve 2.1.325 (Windows) ile gözlendi. Kayıt defteri biçimi ya da protokol değişirse
-  bozulabilir; `scripts/probe_listener.py` (Windows: `probe_listener_win.py`) ile yeniden doğrulanır.
-- İki Mac arasında gerçek oturumlarla denendi. Windows bu makinede gerçek oturumla denendi; Mac ↔ Windows ve Linux
-  henüz canlı denenmedi.
-- Makineler elle girilen IP ile bağlanır; otomatik keşif yok.
-- `notify_when_idle` gibi makine-içi özellikler uzak oturumlarda çalışmaz.
+**Can Claude Code sessions on different computers talk to each other?**
+Not out of the box: the built-in messaging only works on one machine. peerlink makes remote sessions appear as local
+ones so `ListAgents` and `SendMessage` work across machines.
 
-## Geliştirici
+**Do my messages go through the internet or Anthropic?**
+peerlink only talks over your local network (HTTP between your machines). Once a session receives a message it is part of
+that session's conversation, which Claude Code handles as it does any prompt.
 
-```
+**Does it work outside my home or office network?**
+peerlink is designed and tested for a LAN. In principle anything that gives your machines a route to each other on TCP
+port 7437 (a VPN, for example) should work, but that is untested, and since HTTP is plain text you should only do it
+over a trusted tunnel.
+
+**Is this an MCP server or a Claude Code plugin?**
+No. It's a standalone relay plus an optional Claude Code skill. Claude Code itself is unmodified.
+
+**Which Claude Code versions does it work with?**
+See [Limits](#limits). The protocol is undocumented, so a future Claude Code release could change it.
+
+## Limits
+
+- Observed with Claude Code 2.1.296 (macOS) and 2.1.325 (Windows). If the registry format or the protocol changes it
+  may break; re-verify with `scripts/probe_listener.py` (Windows: `probe_listener_win.py`).
+- Tried live between two Macs with real sessions. Windows was tried live on one machine with a real session; Mac ↔ Windows
+  and Linux haven't been tried live yet.
+- Machines are connected by IPs you enter by hand; there is no automatic discovery.
+- Machine-local features such as `notify_when_idle` don't work on remote sessions.
+
+## Development
+
+```bash
 git clone https://github.com/mehmetraufoguz/peerlink.git && cd peerlink
-python3 -m peerlink setup        # kurmadan doğrudan çalıştır (Windows: python -m peerlink)
-python3 scripts/receipt_test.py  # testler: gerçek oturum gerekmez
+python3 -m peerlink setup        # run straight from the checkout (Windows: python -m peerlink)
+python3 scripts/receipt_test.py  # tests: no real session needed
 ```
 
-Testler ve elle denemeler: [docs/TESTING.md](docs/TESTING.md). Claude Code skill'i: [skills/peerlink](skills/peerlink/SKILL.md)
-(`npx skills add mehmetraufoguz/peerlink -g` ile tek başına da kurulur). Lisans: MIT.
+Tests and manual experiments: [docs/TESTING.md](docs/TESTING.md). The Claude Code skill lives in
+[skills/peerlink](skills/peerlink/SKILL.md) and can also be installed on its own with
+`npx skills add mehmetraufoguz/peerlink -g`. The README animation is built from a Lottie file by `assets/build_demo.py`;
+only the GIF is committed. License: MIT.

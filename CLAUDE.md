@@ -1,38 +1,48 @@
 # peerlink
 
-Claude Code oturumlarını LAN üzerinden mesajlaştıran relay. Tek dosya mantık: `peerlink/relay.py`.
-Bağımlılık yok, Python 3.9+. Çalıştır: `python3 -m peerlink <komut>` (Windows: `python -m peerlink`) veya kurulu `peerlink`.
-macOS, Linux ve Windows desteklenir.
+A relay that lets Claude Code sessions message each other over a LAN. All logic is in one file: `peerlink/relay.py`.
+No dependencies, Python 3.9+. Run: `python3 -m peerlink <command>` (Windows: `python -m peerlink`) or the installed `peerlink`.
+macOS, Linux and Windows are supported.
 
-- Protokol belgelenmemiş; `docs/PROTOCOL.md` gözlemle çıkarılmış tel formatını anlatır. Claude Code sürümü
-  değişince `scripts/probe_listener.py` ile yeniden doğrula.
-- `relay.py` içindeki `proxy` alt komutu relay tarafından `sys.executable <dosya> proxy ...` ile spawn edilir;
-  modül kendi içinde kalmalı (relative import ekleme).
-- İşletim sistemine bağlı her şey (IPC: Unix socket / Windows named pipe, süreç yardımcıları, servis: launchd /
-  systemd / Windows Başlangıç) `relay.py` içindeki "platform layer" bölümünde ve `SERVICE` sınıflarında toplanır;
-  geri kalan koda `socket.AF_UNIX`, `os.kill(pid, 0)` (Windows'ta süreci SONLANDIRIR!), `ps`, `launchctl`, `/tmp`,
-  `start_new_session`, `chmod` gibi platforma özgü çağrı ekleme; arayüzü genişlet. Dosya okuyup yazarken `encoding="utf-8"`
-  ver (`read_json`/`write_json`). Windows'ta pipe yolları ters eğik çizgi içerir: `re.sub` yerine koyma dizesinde lambda kullan.
-- Testler gerçek oturum gerektirmez: `python3 scripts/receipt_test.py` izole (geçici dizin) relay + sahte oturumlarla
-  mesaj ve makbuz yollarını doğrular, çalışan relay'e dokunmaz; değişiklikten sonra bunu çalıştır (mümkünse her platformda; yeşil sonuç diğer platform için kanıt değil).
-  `scripts/selfheal_test.py` relay'in kendi kendini onarmasını (IP değişimi, eş adresi, uyku, bozuk proxy, takılan döngü) aynı
-  yalıtımla sınar; `Relay` izleme/onarma mantığına dokununca onu da çalıştır. `scripts/roundtrip_test.py` elle gidiş-dönüş
-  içindir. Adımlar `docs/TESTING.md`.
-- Alıcı Claude makbuzu/cevabı yalnızca mesajı getiren süreçle `from` socket'ini dinleyen süreç aynı pid ise yazar:
-  alıcıya teslimatı daima `from`'daki proxy süreci yapmalı (`deliver_via_proxy`), relay sürecinin kendisi değil.
-- Kurulum betikleri (`install.sh` / `install.ps1`, `bootstrap.*`) yalnızca kurar (komut + skill) ve argüman almaz;
-  makineleri bağlamak ayrı ve etkileşimli: `peerlink setup` (ad, gizli anahtar, karşı IP sorar). Anahtar komut satırına
-  yazdırılmaz.
-- `bootstrap.ps1` / `bootstrap.sh` yorumsuz, yalnızca ASCII ve BOM'suz kalmalı: `irm`/`curl` ile ham olarak çalıştırılırlar;
-  baştaki BOM ya da yanlış çözümlenen karakter ayrıştırma hatası verir. Kullanım bilgisi README'dedir. `install.ps1` ise
-  dosyadan çalışır ve BOM'lu olmalı (Windows PowerShell 5.1 BOM'suz dosyayı ANSI okur).
-- Skill: `skills/peerlink/SKILL.md`; `install.sh` bunu `~/.claude/skills/` altına symlink'ler (Windows: junction). Skill `npx skills add` ile
-  tek başına da kurulabilir; `skills/peerlink/scripts/` içindeki betikler repo'nun geri kalanına bağımlı olmamalı
-  (kod yoksa `bootstrap.sh` URL'sinden kurarlar).
-- Gizli anahtar hiçbir zaman loga veya çıktıya yazılmaz (tek istisna: `peerlink setup` / `secret --generate`, yeni
-  ürettiği anahtarı kullanıcı diğer makineye taşısın diye bir kez terminale yazar).
-- Commit mesajları Conventional Commits: `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`; kırıcı değişiklikte
-  `!` ve `BREAKING CHANGE:` gövdesi. Özet satırı İngilizce, emirsiz, 72 karakter altı.
-- `peerlink autostart on` macOS'ta launchd servisidir (Linux: systemd --user, Windows: Başlangıç klasörü). Repo `~/Documents` altındaysa (geliştirme makinesi) servis `~/.peerlink`
-  çalışma kopyasından çalışır; o kopya bu repodan klonlanır ve `autostart on`/`update` ile `git pull` edilir. Yani
-  bu repoda commit'lenmemiş değişiklik servise yansımaz.
+- The protocol is undocumented; `docs/PROTOCOL.md` describes the wire format as observed. When the Claude Code version
+  changes, re-verify with `scripts/probe_listener.py`.
+- The `proxy` subcommand in `relay.py` is spawned by the relay as `sys.executable <file> proxy ...`; the module must
+  stay self-contained (no relative imports).
+- Everything OS-specific (IPC: Unix socket / Windows named pipe, process helpers, service: launchd / systemd / Windows
+  Startup folder) is collected in the "platform layer" section of `relay.py` and in the `SERVICE` classes. Don't add
+  platform-specific calls such as `socket.AF_UNIX`, `os.kill(pid, 0)` (it TERMINATES the process on Windows!), `ps`,
+  `launchctl`, `/tmp`, `start_new_session` or `chmod` to the rest of the code; extend the interface instead. Pass
+  `encoding="utf-8"` when reading and writing files (`read_json`/`write_json`). Pipe paths on Windows contain
+  backslashes: use a lambda as the replacement in `re.sub` instead of a replacement string.
+- Tests don't need a real session: `python3 scripts/receipt_test.py` verifies the message and receipt paths with an
+  isolated (temporary directory) relay and fake sessions and doesn't touch a running relay; run it after every change
+  (on every platform if you can; a green result on one platform is no evidence for another).
+  `scripts/selfheal_test.py` tests the relay's self-healing (IP change, peer address, sleep, broken proxy, stuck loop)
+  with the same isolation; run it too when you touch the `Relay` monitoring/repair logic. `scripts/roundtrip_test.py`
+  is for manual round trips. Steps are in `docs/TESTING.md`.
+- The recipient Claude only writes a receipt/reply if the process that delivered the message and the process listening
+  on the `from` socket have the same pid: delivery to the recipient must always be done by the proxy process behind
+  `from` (`deliver_via_proxy`), never by the relay process itself.
+- The install scripts (`install.sh` / `install.ps1`, `bootstrap.*`) only install (command + skill) and take no arguments;
+  connecting machines is a separate, interactive step: `peerlink setup` (asks for name, shared secret, the other IP).
+  The secret is never printed on the command line.
+- `bootstrap.ps1` / `bootstrap.sh` must stay comment-free, ASCII-only and BOM-free: they are run raw via `irm` / `curl`,
+  and a leading BOM or a wrongly decoded character causes a parse error. Usage info lives in the README.
+  `install.ps1` runs from a file and must have a BOM (Windows PowerShell 5.1 reads a BOM-less file as ANSI).
+- The skill is `skills/peerlink/SKILL.md`; `install.sh` symlinks it under `~/.claude/skills/` (Windows: junction). The
+  skill can also be installed on its own with `npx skills add`; the scripts in `skills/peerlink/scripts/` must not depend
+  on the rest of the repo (if the code is missing they install it from the `bootstrap.sh` URL).
+- The secret is never written to a log or to output (the only exception: `peerlink setup` / `secret --generate` print a
+  freshly generated secret to the terminal once, so the user can carry it to the other machine).
+- Commit messages follow Conventional Commits: `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`; a breaking
+  change gets `!` and a `BREAKING CHANGE:` body. Subject line in English, imperative-free, under 72 characters.
+- `peerlink autostart on` is a launchd service on macOS (Linux: systemd --user, Windows: Startup folder). If the repo is
+  under `~/Documents` (the dev machine) the service runs from the `~/.peerlink` working copy; that copy is cloned from
+  this repo and updated with `git pull` by `autostart on` / `update`. So uncommitted changes in this repo don't reach
+  the service.
+- Everything user-facing is in English (README, docs, CLI output, skill). The README animation is generated by
+  `assets/build_demo.py` (dev-only dependencies listed in its docstring): it writes a Lottie file
+  `assets/peerlink-demo.json`, renders `peerlink-demo.gif` (used in the README), `peerlink-demo.mp4` and
+  `social-preview.png` (upload it manually in the repository's Settings -> Social preview). Only the GIF and the PNG are
+  committed; the JSON and MP4 are gitignored build outputs, so run the script without `--only` to regenerate them
+  (`--only gif` needs the JSON). Change the demo text in the script and re-run it; don't edit the JSON by hand.
