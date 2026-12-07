@@ -20,7 +20,8 @@ Commands:
   peerlink down    stop the relay;  peerlink restart  after a config change
   peerlink autostart on|off|status   start at login (macOS launchd, Linux systemd --user, Windows Startup folder)
   peerlink update  git pull + refresh the install + restart the relay
-  peerlink setup   interactive pairing: label, shared secret, the other machine's IP; starts the relay
+  peerlink setup   interactive pairing: name, pairing code, the other computer's address; starts the relay
+  peerlink skill   install/refresh the Claude Code skill (~/.claude/skills/peerlink)
   peerlink peer add|rm|ls  peer machines;  peerlink label [name];  peerlink secret [--generate];  peerlink config
                    (if the relay is running, it restarts itself when the config changes)
   peerlink who     who is there: relay status, local sessions, proxies, sessions on peers  [--host HOST]
@@ -45,7 +46,7 @@ reverse proxy in front if you want.
 import argparse, glob, hashlib, http.client, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -1235,18 +1236,22 @@ def cmd_doctor(a, cfg):
              f"export PATH=\"{bindir}:$PATH\"  (or use python3 -m peerlink / python3 ~/.peerlink/peerlink/relay.py)")
     else:
         ok("peerlink is on PATH")
+    sst = skill_state()
+    if sst in ("linked", "current"): ok("Claude Code skill is installed")
+    elif sst in ("missing", "outdated") and os.path.isdir(os.path.dirname(os.path.dirname(SKILL_DST))):
+        warn("the Claude Code skill is " + ("not installed" if sst == "missing" else "out of date"), "peerlink skill")
 
     port = resolve(a, cfg, "port", DEFAULT_PORT)
     secret = resolve(a, cfg, "secret", env="PEERLINK_SECRET")
     peers = peer_list(a, cfg)
     label = resolve(a, cfg, "label", HOSTNAME)
     if not os.path.exists(CONFIG_PATH):
-        fail(f"no config: {CONFIG_PATH}", "peerlink setup   (the user runs it themselves; the secret must not be typed into the chat)")
+        fail(f"no config: {CONFIG_PATH}", "peerlink setup   (the user runs it themselves; the pairing code must not be typed into the chat)")
     else:
         ok(f"config: {CONFIG_PATH}")
-        if not secret: fail("no secret in the config", "peerlink setup")
-        elif secret.startswith(("CHANGE", "DEGISTIR")): fail("the secret in the config is a placeholder", "peerlink setup")  # DEGISTIR: placeholder of older example configs
-        if not peers: fail("peers is empty in the config", "peerlink peer add <the other machine's IP>   (or: peerlink setup)")
+        if not secret: fail("no pairing code in the config", "peerlink setup")
+        elif secret.startswith(("CHANGE", "DEGISTIR")): fail("the pairing code in the config is a placeholder", "peerlink setup")  # DEGISTIR: placeholder of older example configs
+        if not peers: fail("no other computer added yet", "peerlink peer add <address of the other computer>   (or: peerlink setup)")
         if label == HOSTNAME and not cfg.get("label"): warn(f"no label set, the hostname will be used: {HOSTNAME}")
 
     if IS_WIN:
@@ -1302,7 +1307,7 @@ def cmd_doctor(a, cfg):
             if r.get("label") == label: fail(f"peer {h}:{prt} has the same label as you ({label}); labels must be unique per machine", "--label with a different name")
             else: ok(f"peer {h}:{prt} UP label={r['label']} sessions={len(r['sessions'])}")
         except RuntimeError as e:
-            if "401" in str(e): fail(f"peer {h}:{prt} 401: shared secret mismatch", "both machines must have the same secret")
+            if "401" in str(e): fail(f"peer {h}:{prt} 401: pairing code mismatch", "both machines must use the same pairing code (peerlink secret)")
             else: fail(f"peer {h}:{prt} error: {e}")
         except socket.timeout:
             fail(f"peer {h}:{prt} timed out: wrong IP, machine is off, or a firewall is blocking port {prt}", "on the other machine: peerlink doctor; on macOS, allow incoming connections for python3 in the firewall")
@@ -1352,7 +1357,7 @@ def cmd_peer(a, cfg):
                 r = http_json(h, prt, secret, "GET", "/sessions", timeout=3)
                 print(f"  {pth:<32} UP    label={r['label']}  sessions={len(r['sessions'])}")
             except RuntimeError as e:
-                print(f"  {pth:<32} 401   shared secret mismatch" if "401" in str(e) else f"  {pth:<32} ERROR {e}")
+                print(f"  {pth:<32} 401   pairing code mismatch" if "401" in str(e) else f"  {pth:<32} ERROR {e}")
             except Exception as e:
                 print(f"  {pth:<32} DOWN  {e.__class__.__name__}")
         return
@@ -1380,18 +1385,36 @@ def cmd_label(a, cfg):
     restart_if_running(a, cfg, "label changed")
 
 
+CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no look-alikes (i, l, o, 0, 1)
+
+
+def new_pairing_code():
+    """A short code people can read out and type: four groups of five characters (about 99 bits). It is the shared secret."""
+    return "-".join("".join(secrets.choice(CODE_ALPHABET) for _ in range(5)) for _ in range(4))
+
+
+def clean_code(s):
+    """A pairing code that was typed or pasted: ignore case, spaces and missing dashes. Anything that doesn't look like one of
+    our codes (an older long secret, a self-chosen passphrase) is returned unchanged."""
+    s = s.strip()
+    flat = re.sub(r"[ -]", "", s).lower()
+    if re.fullmatch(r"[A-Za-z0-9]{5}([ -]?[A-Za-z0-9]{5}){3}", s) and set(flat) <= set(CODE_ALPHABET):
+        return "-".join(flat[i:i + 5] for i in range(0, 20, 5))
+    return s
+
+
 def cmd_secret(a, cfg):
     import getpass
     if a.generate:
-        val = secrets.token_hex(24); print(val); print("(use this same secret on the other machines)", file=sys.stderr)
+        val = new_pairing_code(); print(val); print("(use this same pairing code on the other computers)", file=sys.stderr)
     elif not sys.stdin.isatty():
-        val = sys.stdin.readline().strip()
+        val = clean_code(sys.stdin.readline())
     else:
-        val = getpass.getpass("shared secret (input is hidden): ")
-    if len(val) < 16: sys.exit("the secret must be at least 16 characters (suggestion: peerlink secret --generate)")
+        val = clean_code(getpass.getpass("pairing code (input is hidden): "))
+    if len(val) < 16: sys.exit("the pairing code must be at least 16 characters (suggestion: peerlink secret --generate)")
     cfg["secret"] = val; save_config(cfg, a.config)
-    print(f"secret saved ({len(val)} characters) -> {a.config or CONFIG_PATH}")
-    restart_if_running(a, cfg, "secret changed")
+    print(f"pairing code saved ({len(val)} characters) -> {a.config or CONFIG_PATH}")
+    restart_if_running(a, cfg, "pairing code changed")
 
 
 def _ask(prompt, default=""):
@@ -1411,53 +1434,82 @@ def cmd_setup(a, cfg):
         sys.exit("\ncancelled (no input available). Run it in a terminal: peerlink setup")
 
 
+def print_next_steps(label, ip, code, peers):
+    """What to do next, with this computer's details filled in so it can be copied. `code` is the pairing code if it was
+    generated just now (it is shown only then), else None. The first computer (no code yet known elsewhere, or no peer
+    address) gets the full instructions for the other computer; a computer paired with a code it was given only needs the
+    last step on the first one."""
+    print(f"\nThis computer: {label}" + (f" ({ip})" if ip else ""))
+    if peers and not code:
+        print(f"Last step, on the other computer: peerlink peer add {ip or '<the address of this computer>'}")
+        print("(skip it if you already entered this computer's address there)")
+        return
+    print("On your other computer:")
+    print("  1. install peerlink: https://github.com/mehmetraufoguz/peerlink#install")
+    print("  2. run: peerlink setup")
+    print(f"  3. answer: name = anything but '{label}'; pairing code = " + (code or "the same one you used here")
+          + f"; address = {ip or 'the IP address of this computer'}")
+    if not peers:
+        print("Then, back here: peerlink peer add <address of the other computer>")
+
+
 def _setup(a, cfg):
-    """Interactive pairing: asks for the label, the shared secret and the IPs of the other machines, writes the config,
+    """Interactive pairing: asks for a name, the pairing code and the address of the other computer, writes the config,
     starts the relay (optionally with autostart at login) and runs doctor. Flags (--label/--secret/--peer) skip the
     questions; the install scripts (install.sh / install.ps1) don't run this command, the user runs it separately."""
     import getpass
     interactive = sys.stdin is not None and sys.stdin.isatty()
-    print("peerlink setup: connects this machine to the other machines (config: %s)\n" % (a.config or CONFIG_PATH))
+    print("peerlink setup: connect this computer to your other computer(s)   (config: %s)\n" % (a.config or CONFIG_PATH))
 
-    # 1) label
+    # 1) name
     label = a.label
     if not label:
         default = cfg.get("label") or HOSTNAME
-        label = _ask("1/3  This machine's name (shown as 'name/session' on the other machines)", default) if interactive else default
+        if interactive:
+            print("1/3  Name of this computer. Your Claude sessions show up as 'name/session' on the others.")
+            label = _ask("     name (press Enter for the suggestion)", default)
+        else:
+            label = default
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", label):
-        sys.exit("label: must start with a letter or digit, at most 32 characters, only letters, digits and . _ -")
+        sys.exit("name: must start with a letter or digit, at most 32 characters, only letters, digits and . _ -")
 
-    # 2) shared secret
+    # 2) pairing code (the shared secret)
     have = cfg.get("secret") if cfg.get("secret") and not str(cfg["secret"]).startswith(("CHANGE", "DEGISTIR")) else None
+    generated = None
     if a.secret:
         secret = a.secret
-    elif have and (not interactive or _yes("2/3  Keep the saved shared secret?", True)):
-        secret = have; print("     kept the existing shared secret")
+    elif have and (not interactive or _yes("2/3  Keep the saved pairing code?", True)):
+        secret = have; print("     kept the existing pairing code")
     elif interactive:
-        print("2/3  Shared secret: it must be the SAME on all machines. On the first machine leave it empty and a new one is generated; on the others enter the first machine's.")
-        secret = getpass.getpass("     secret (input is hidden): ").strip()
+        print("2/3  Pairing code: one short code, the same on every computer.")
+        print("     First computer: just press Enter and a new code is made for you.")
+        print("     Other computers: paste the code from the first one (typing is hidden).")
+        secret = clean_code(getpass.getpass("     code: "))
         if not secret:
-            secret = secrets.token_hex(24)
-            print(f"     generated a new secret; enter this one on the other machines: {secret}")
+            secret = generated = new_pairing_code()
+            print(f"     new pairing code: {secret}")
+            print("     keep it handy: you enter it on your other computer")
     else:
-        sys.exit("no shared secret: run in a terminal or pass --secret")
-    if len(secret) < 16: sys.exit("the secret must be at least 16 characters")
+        sys.exit("no pairing code: run in a terminal or pass --secret")
+    if len(secret) < 16: sys.exit("the pairing code must be at least 16 characters")
 
-    # 3) peers
+    # 3) the other computer(s)
     peers = list(a.peer)
     if not peers:
         current = list(cfg.get("peers", []))
         if interactive:
-            raw = _ask("3/3  IP of the machine to connect to (separate several with commas)", ", ".join(current))
+            print("3/3  Address of your other computer: its IP address (like 192.168.1.20) or name (like macb.local).")
+            print("     Find it there: macOS 'ipconfig getifaddr en0' - Linux 'hostname -I' - Windows 'ipconfig'")
+            print("     Don't have it yet? Press Enter to skip and add it later with: peerlink peer add <address>")
+            raw = _ask("     address", ", ".join(current))
             peers = [x for x in re.split(r"[,\s;]+", raw) if x]
         else:
             peers = current
-    if not peers: print("     warning: no peers entered; to add one later: peerlink peer add <IP>")
 
     cfg = {**cfg, "label": label, "secret": secret, "peers": peers}
     cfg.setdefault("port", DEFAULT_PORT); cfg.setdefault("bind", "0.0.0.0"); cfg.setdefault("advertise", None); cfg.setdefault("interval", 5)
     save_config(cfg, a.config)
-    print(f"\nsaved: label={label}, peers={peers or '(none)'}, secret=({len(secret)} characters)")
+    print(f"\nsaved: name={label}, other computers={peers or '(none yet)'}, pairing code=({len(secret)} characters)")
     if a.no_start: return
 
     # 4) start
@@ -1465,8 +1517,53 @@ def _setup(a, cfg):
     a.daemon = True; cmd_restart(a, cfg)
     if SERVICE and not autostart_enabled() and (a.autostart or (interactive and _yes("\nStart automatically at login?", True))):
         a.action = "on"; cmd_autostart(a, cfg)
-    print()
-    cmd_doctor(a, cfg)
+    if interactive and skill_state() in ("missing", "outdated") and os.path.isdir(os.path.dirname(os.path.dirname(SKILL_DST))) \
+            and _yes("\nInstall the peerlink skill, so Claude can help you use peerlink?", True):
+        a.action = "install"; cmd_skill(a, cfg)
+    print_next_steps(label, cfg.get("advertise") or detect_local_ip(), generated, peers)
+    if peers:
+        print()
+        cmd_doctor(a, cfg)
+
+
+# ---------------------------------------------------------------- the Claude Code skill
+SKILL_SRC = os.path.join(REPO_DIR, "skills", "peerlink")
+SKILL_DST = os.path.expanduser("~/.claude/skills/peerlink")
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f: return f.read()
+    except OSError: return None
+
+
+def skill_state():
+    """missing | linked (a link into a checkout, kept current by git) | current | outdated (our own older copy) |
+    foreign (something else lives there) | unavailable (this install ships no skill files)"""
+    mine = _read_bytes(os.path.join(SKILL_SRC, "SKILL.md"))
+    if mine is None: return "unavailable"
+    if not os.path.lexists(SKILL_DST): return "missing"
+    theirs = _read_bytes(os.path.join(SKILL_DST, "SKILL.md"))
+    if theirs is None or b"name: peerlink" not in theirs: return "foreign"
+    if os.path.islink(SKILL_DST) or os.path.realpath(SKILL_DST) == os.path.realpath(SKILL_SRC): return "linked"
+    return "current" if theirs == mine else "outdated"
+
+
+def cmd_skill(a, cfg):
+    st = skill_state()
+    if st == "unavailable": sys.exit("this install doesn't include the skill files; use: npx skills add mehmetraufoguz/peerlink -g")
+    if getattr(a, "action", "install") == "status":
+        print(f"skill: {st} ({SKILL_DST})"); return
+    if st in ("linked", "current"):
+        print(f"skill already installed: {SKILL_DST}"); return
+    if st == "foreign": sys.exit(f"{SKILL_DST} exists and is not the peerlink skill; move it away first")
+    try:
+        if st == "outdated": shutil.rmtree(SKILL_DST)
+        os.makedirs(os.path.dirname(SKILL_DST), exist_ok=True)
+        shutil.copytree(SKILL_SRC, SKILL_DST, ignore=shutil.ignore_patterns("__pycache__"))
+    except OSError as e:
+        sys.exit(f"could not install the skill into {SKILL_DST}: {e}")
+    print(f"skill installed: {SKILL_DST}" + ("  (refreshed; run this again after updating peerlink)" if st == "outdated" else ""))
 
 
 def cmd_config(a, cfg):
@@ -1754,8 +1851,23 @@ def cmd_autostart(a, cfg):
             print("autostart is off" + ("" if removed else " (there was no entry)") + "; the running relay was left alone (to stop it: peerlink down)")
 
 
+def package_manager():
+    """'homebrew' or 'scoop' if this copy of peerlink was installed by that package manager (it owns the files, so updates go
+    through it), else None."""
+    real = os.path.realpath(REPO_DIR).lower().replace("\\", "/")
+    if "/cellar/peerlink/" in real: return "homebrew"
+    if "/scoop/apps/peerlink/" in real: return "scoop"
+    return None
+
+
 def cmd_update(a, cfg):
     port = int(resolve(a, cfg, "port", DEFAULT_PORT))
+    pm = package_manager()
+    if pm:
+        upgrade = {"homebrew": "brew upgrade peerlink", "scoop": "scoop update peerlink"}[pm]
+        print(f"peerlink was installed with {pm.capitalize()}, so it is updated there:\n  {upgrade}\n"
+              "afterwards, apply the new version and refresh the Claude Code skill:\n  peerlink restart\n  peerlink skill")
+        return
     if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
         sys.exit(f"{REPO_DIR} is not a git repository (installed with pipx?). To update: pipx install --force git+https://github.com/mehmetraufoguz/peerlink")
     before = subprocess.run(["git", "-C", REPO_DIR, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -1892,16 +2004,18 @@ def main(argv=None):
     pe = sub.add_parser("peer", help="manage peer machines: add <host>... | rm <host>... | ls"); common(pe)
     pe.add_argument("action", choices=["add", "rm", "ls"]); pe.add_argument("hosts", nargs="*", help="HOST[:PORT] or a Bonjour name (Name.local)")
     lb = sub.add_parser("label", help="show/change this machine's label"); common(lb); lb.add_argument("name", nargs="?")
-    se = sub.add_parser("secret", help="save the shared secret, asking with hidden input (or generate one with --generate)"); common(se)
+    se = sub.add_parser("secret", help="save the pairing code (the shared secret), asking with hidden input (or generate one with --generate)"); common(se)
     se.add_argument("--generate", action="store_true")
-    st = common(sub.add_parser("setup", help="interactive pairing: asks for the label, the shared secret and the other machine's IP; starts the relay"))
+    st = common(sub.add_parser("setup", help="interactive pairing: asks for a name, the pairing code and the other computer's address; starts the relay"))
     st.add_argument("--label"); st.add_argument("--autostart", action="store_true", help="start automatically at login (without asking)")
     st.add_argument("--no-start", action="store_true", help="only write the config, don't start the relay")
+    sk = sub.add_parser("skill", help="install or refresh the Claude Code skill (~/.claude/skills/peerlink)")
+    sk.add_argument("action", nargs="?", choices=["install", "status"], default="install")
     sub.add_parser("config", help="show the config (secret masked)")
     sub.add_parser("clean", help="delete stale proxy records")
     au = common(sub.add_parser("autostart", help="start automatically at login (macOS launchd, Linux systemd --user, Windows Startup folder): on | off | status"))
     au.add_argument("action", choices=["on", "off", "status"])
-    common(sub.add_parser("update", help="update the repo (git pull) and refresh the install; restart the relay if it is running"))
+    common(sub.add_parser("update", help="update peerlink (git pull, or the brew/scoop command for package installs) and refresh the install"))
     common(sub.add_parser("doctor", help="check the environment: python, config, relay, peers, firewall, stale proxies"))
 
     p = sub.add_parser("proxy")
@@ -1914,7 +2028,7 @@ def main(argv=None):
     cfg = load_config(a.config)
     {"up": cmd_up, "down": cmd_down, "restart": cmd_restart, "who": cmd_who, "send": cmd_send, "clean": cmd_clean,
      "doctor": cmd_doctor, "autostart": cmd_autostart, "update": cmd_update, "peer": cmd_peer, "label": cmd_label,
-     "secret": cmd_secret, "config": cmd_config, "setup": cmd_setup, "proxy": lambda a, c: cmd_proxy(a)}[a.cmd](a, cfg)
+     "secret": cmd_secret, "config": cmd_config, "setup": cmd_setup, "skill": cmd_skill, "proxy": lambda a, c: cmd_proxy(a)}[a.cmd](a, cfg)
 
 
 if __name__ == "__main__":
