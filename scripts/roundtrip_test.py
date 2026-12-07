@@ -1,5 +1,5 @@
-"""İki sahte oturum (LAN-PROBE, LAN-PROBE-2) arasında relay üzerinden gidiş-dönüş testi.
-Gerçek oturumlar kullanılmaz; çerçeveler doğrudan proxy socket'lerine yazılır."""
+"""Round-trip test between two fake sessions (LAN-PROBE, LAN-PROBE-2) through the relay.
+No real sessions are used; frames are written directly to the proxy sockets."""
 import json, glob, os, socket, hashlib, time, uuid, sys
 SESS = os.path.expanduser('~/.claude/sessions')
 def regs():
@@ -16,16 +16,16 @@ def send(target, sender, text):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(target['messagingSocketPath'])
     s.sendall((json.dumps({"type":"auth","token":token(target)})+"\n"+json.dumps(frame)+"\n").encode()); s.close()
 p1, p2 = by_name('LAN-PROBE'), by_name('LAN-PROBE-2')
-# 1) LAN-PROBE -> remote/LAN-PROBE-2 (proxy) -> relay -> LAN-PROBE-2 (gerçek socket)
+# 1) LAN-PROBE -> remote/LAN-PROBE-2 (proxy) -> relay -> LAN-PROBE-2 (real socket)
 send(by_name('remote/LAN-PROBE-2'), p1, 'RT-1: LAN-PROBE -> LAN-PROBE-2')
 time.sleep(1.5)
-# 2) LAN-PROBE-2 "cevap verir": relay'in LAN-PROBE-2'ye teslim ettiği çerçevedeki from yolunu kullanır
+# 2) LAN-PROBE-2 "replies": it uses the from path in the frame the relay delivered to LAN-PROBE-2
 last = [l for l in open(os.environ.get('PROBE_LOG', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'probe.log'))) if 'RT-1' in l][-1]
 import re; reply_to = re.search(r'from=\\\\"uds:([^\\\\]+)', last).group(1)
-print('LAN-PROBE-2 gördüğü cevap adresi:', reply_to, '-> proxy adı:', next(r['name'] for r in regs() if r['messagingSocketPath']==reply_to))
+print('reply address LAN-PROBE-2 sees:', reply_to, '-> proxy name:', next(r['name'] for r in regs() if r['messagingSocketPath']==reply_to))
 tgt = next(r for r in regs() if r['messagingSocketPath']==reply_to)
-send(tgt, p2, 'RT-2: LAN-PROBE-2 -> LAN-PROBE (cevap)')
+send(tgt, p2, 'RT-2: LAN-PROBE-2 -> LAN-PROBE (reply)')
 time.sleep(1.5)
 last = [l for l in open(os.environ.get('PROBE_LOG', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'probe.log'))) if 'RT-2' in l][-1]
 got = re.search(r'from=\\\\"uds:([^\\\\]+)', last).group(1)
-print('LAN-PROBE aldığı cevabın from adresi:', got, '-> proxy adı:', next(r['name'] for r in regs() if r['messagingSocketPath']==got))
+print('from address of the reply LAN-PROBE received:', got, '-> proxy name:', next(r['name'] for r in regs() if r['messagingSocketPath']==got))

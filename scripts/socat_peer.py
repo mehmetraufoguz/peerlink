@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-socat deneyi: uzak makinedeki bir Claude oturumunun Unix socket'ini TCP üzerinden
-yerel /tmp/cc-socks/ altına tünelle ve sahte bir registry kaydı ile "peer" gibi göster.
+socat experiment: tunnel the Unix socket of a Claude session on a remote machine over TCP into the local
+/tmp/cc-socks/ and present it as a "peer" with a fake registry record.
 
-Uzak makinede (B) önce socket'i TCP'ye aç:
+On the remote machine (B) first expose the socket over TCP:
   socat TCP-LISTEN:7439,reuseaddr,fork UNIX-CONNECT:/tmp/cc-socks/<pid>.sock
   (token:  cat ~/.claude/sessions/<pid>.*.key)
 
-Bu makinede (A):
-  python3 socat_peer.py --name "B/Super Frontend" --remote-host 192.168.1.20 --remote-port 7439 --remote-token <token>
+On this machine (A):
+  python3 socat_peer.py --name "B/API" --remote-host 192.168.1.20 --remote-port 7439 --remote-token <token>
 
-Not: Gönderen, token'ı YEREL key dosyasından okuyup uzak oturuma yollar; o yüzden
-uzak oturumun gerçek token'ı buraya kopyalanmak zorunda. Çerçevedeki from="uds:/tmp/cc-socks/<A pid>.sock"
-yeniden yazılmadığı için uzak taraf cevap veremez (A'daki yol B'de yok). Bu yüzden
-üretimde socat değil, peerlink up tercih edilmeli.
+Note: the sender reads the token from the LOCAL key file and sends it to the remote session, so the remote
+session's real token has to be copied here. Because from="uds:/tmp/cc-socks/<A pid>.sock" in the frame is not
+rewritten, the remote side can't reply (that path on A doesn't exist on B). So in production use peerlink up,
+not socat.
 """
 import argparse, hashlib, json, os, signal, subprocess, sys, time
 

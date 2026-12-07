@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# peerlink kurulu mu? Değilse kur (komut + skill); kuruluysa `peerlink doctor` çalıştır.
+# Is peerlink installed? If not, install it (command + skill); if it is, run `peerlink doctor`.
 #
-#   ensure.sh --check   # yalnızca durum: çıkış 0 = kurulu ve hazır, 2 = kurulu ama sorunlu, 3 = kurulu değil
-#   ensure.sh           # kurulu değilse kur, sonra doctor
+#   ensure.sh --check   # status only: exit 0 = installed and ready, 2 = installed but has problems, 3 = not installed
+#   ensure.sh           # if not installed, install it, then run doctor
 #
-# Makineleri bağlamak (`peerlink setup`) etkileşimlidir ve anahtar sorar; bu betik onu çalıştırmaz, kullanıcı çalıştırır.
-# Skill tek başına (npx skills add ile) kurulmuş olabilir; kod yoksa bootstrap.sh ile ~/.peerlink altına indirilir.
-# (Windows'ta kurulum PowerShell'dedir: README "Kurulum" bölümü.)
+# Connecting machines (`peerlink setup`) is interactive and asks for the secret; this script doesn't run it, the user does.
+# The skill may have been installed on its own (via npx skills add); if the code is missing it is downloaded to ~/.peerlink with bootstrap.sh.
+# (On Windows the install is done in PowerShell: see the README "Install" section.)
 set -uo pipefail
 BOOTSTRAP="${PEERLINK_BOOTSTRAP:-https://raw.githubusercontent.com/mehmetraufoguz/peerlink/main/bootstrap.sh}"
 DIR="${PEERLINK_DIR:-$HOME/.peerlink}"
@@ -25,15 +25,15 @@ find_cli() {
 
 CLI="$(find_cli)" || CLI=""
 if [ -z "$CLI" ]; then
-  echo "peerlink: KURULU DEĞİL"
+  echo "peerlink: NOT INSTALLED"
   [ $CHECK -eq 1 ] && exit 3
   command -v git >/dev/null && command -v curl >/dev/null && [ -n "$PY" ] \
-    || { echo "git, curl ve python 3.9+ gerekli" >&2; exit 1; }
-  echo "kuruluyor: $BOOTSTRAP -> $DIR"
+    || { echo "git, curl and python 3.9+ are required" >&2; exit 1; }
+  echo "installing: $BOOTSTRAP -> $DIR"
   curl -fsSL "$BOOTSTRAP" | bash || exit 1
-  CLI="$(find_cli)" || { echo "kurulum sonrası komut bulunamadı" >&2; exit 1; }
+  CLI="$(find_cli)" || { echo "command not found after install" >&2; exit 1; }
 else
-  echo "peerlink: kurulu ($CLI)"
+  echo "peerlink: installed ($CLI)"
 fi
 
 $CLI doctor; rc=$?
