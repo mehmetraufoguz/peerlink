@@ -7,3 +7,7 @@ dist/
 .venv/
 .DS_Store
 config.json
+
+# demo animation build outputs (regenerate with assets/build_demo.py)
+assets/peerlink-demo.json
+assets/peerlink-demo.mp4

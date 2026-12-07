@@ -5,13 +5,34 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "peerlink"
 version = "0.8.0"
-description = "Claude Code oturumlarını LAN üzerinden birbirine bağlayan relay (uzak oturumlar yerel peer gibi görünür)"
+description = "LAN relay that lets Claude Code sessions on different machines message each other (remote sessions appear in ListAgents). Zero dependencies; macOS, Linux, Windows."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Mehmet Rauf Oğuz" }]
-keywords = ["claude-code", "agents", "relay", "lan", "cross-session"]
+keywords = [
+    "claude-code", "claude", "anthropic", "ai-agents", "multi-agent", "agent-communication",
+    "cross-session", "cross-machine", "relay", "lan", "messaging",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications",
+    "Topic :: Software Development",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/mehmetraufoguz/peerlink"
+Repository = "https://github.com/mehmetraufoguz/peerlink"
+Issues = "https://github.com/mehmetraufoguz/peerlink/issues"
+Documentation = "https://github.com/mehmetraufoguz/peerlink#readme"
 
 [project.scripts]
 peerlink = "peerlink.relay:main"
