@@ -52,10 +52,25 @@ subprocess reads from a file (to imitate a network change) and the watchdog/prox
 To see that the test measures something, break a repair: put a `return` at the top of `verify_proxies`, a `return` at the
 top of `learn`, or turn the `self.on_wake(gap)` call in `reconcile` into `if False:`; the corresponding step should fail.
 
-## Setup wizard
+## Onboarding test
 
-`peerlink setup` is interactive. To try it without touching your real config, give it a separate config file and
-`--no-start`:
+```bash
+python3 scripts/cli_test.py            # Windows: python scripts\cli_test.py
+```
+
+About 20 seconds. Everything runs under a temporary HOME, so your real config, `~/.claude` and any running relay are
+untouched. It verifies:
+
+- Pairing codes: format, uniqueness, and that typed or pasted codes are normalized (case, spaces, dashes) while older
+  long secrets and self-chosen passphrases are left alone.
+- The interactive `peerlink setup` prompts, driven through a pty (skipped on Windows): Enter, Enter, Enter on the first
+  computer; a pasted code and an address on the second.
+- `setup` with flags, including a real loopback relay that is started, checked by doctor and stopped.
+- The "next steps" text for the first and the second computer.
+- `peerlink skill`: install, current, outdated and refresh, and refusing to overwrite someone else's skill.
+- Homebrew/Scoop detection, and that `peerlink update` points at `brew upgrade` instead of running `git pull`.
+
+To try the wizard by hand without touching your real config, give it a separate config file and `--no-start`:
 
 ```bash
 python3 -m peerlink --config /tmp/demo.json setup --no-start

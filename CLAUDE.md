@@ -46,3 +46,17 @@ macOS, Linux and Windows are supported.
   `social-preview.png` (upload it manually in the repository's Settings -> Social preview). Only the GIF and the PNG are
   committed; the JSON and MP4 are gitignored build outputs, so run the script without `--only` to regenerate them
   (`--only gif` needs the JSON). Change the demo text in the script and re-run it; don't edit the JSON by hand.
+- Distribution: besides the one-line installers there is Homebrew (formula `Formula/peerlink.rb` in
+  `mehmetraufoguz/homebrew-tap`, installs the tagged source tarball into `libexec` behind a small wrapper that calls
+  Homebrew's python) and Scoop (`bucket/peerlink.json` in `mehmetraufoguz/scoop-peerlink`, installs the tagged zip and
+  shims `peerlink/relay.py`). Package installs aren't git checkouts: `package_manager()` detects them from the path
+  (`Cellar/peerlink`, `scoop/apps/peerlink`) and `peerlink update` then only prints the brew/scoop command. They ship no
+  skill symlink, hence `peerlink skill` (copies `skills/peerlink` into `~/.claude/skills`).
+- Release: bump the version in `peerlink/relay.py` (`__version__`), `pyproject.toml` and `skills/peerlink/SKILL.md`
+  (major.minor), run all three test scripts, commit, push, `git tag vX.Y.Z && git push origin vX.Y.Z`,
+  `gh release create vX.Y.Z --generate-notes`. Then update both package repos: the formula's `url`/`sha256` use
+  `https://github.com/mehmetraufoguz/peerlink/archive/refs/tags/vX.Y.Z.tar.gz`, the Scoop manifest's `version`/`hash` the
+  matching `.zip` (the two archives have different hashes: `curl -sL <url> | shasum -a 256`).
+- Wording: user-facing text calls the shared secret the "pairing code" and a peer "the other computer"; the config key,
+  the `secret` command and the `X-Peerlink-Secret` header keep the old name. Keep onboarding plain: don't add questions
+  to `peerlink setup` without a default, and keep the skill free of jargon (relay, proxy, port) outside troubleshooting.
